@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
 
   interface HealthResponse {
@@ -11,17 +12,15 @@
     path: string;
   }
 
-  type ConnectionStatus = "connecting" | "connected" | "error";
   type Screen = "start" | "login" | "workspace";
 
   let screen = $state<Screen>("start");
   let isExiting = $state(false);
   let isCheckingConfig = $state(false);
-  let status = $state<ConnectionStatus>("connecting");
-  let port = $state<number | null>(null);
-  let health = $state<HealthResponse | null>(null);
-  let errorMessage = $state<string | null>(null);
-  let lastChecked = $state<string | null>(null);
+  let port: number | null = null;
+  let backendError = $state<string | null>(null);
+  let actionError = $state<string | null>(null);
+  let isRetryingBackend = $state(false);
 
   let username = $state("");
   let password = $state("");
@@ -46,9 +45,10 @@
     return backendPort;
   }
 
-  async function checkBackendHealth() {
-    status = "connecting";
-    errorMessage = null;
+  async function checkBackendHealth(showRetrying = false) {
+    if (showRetrying) {
+      isRetryingBackend = true;
+    }
 
     try {
       const backendPort = await getBackendPort();
@@ -59,25 +59,36 @@
       }
 
       const data = (await response.json()) as HealthResponse;
-      health = data;
-      status = data.status === "ok" ? "connected" : "error";
-      lastChecked = new Date().toLocaleTimeString();
+      if (data.status !== "ok") {
+        throw new Error("Background engine reported an unhealthy status.");
+      }
+
+      backendError = null;
     } catch (err) {
-      status = "error";
-      health = null;
-      errorMessage = extractErrorMessage(err, "Unknown error");
+      backendError = extractErrorMessage(err, "Unable to reach the background engine.");
+    } finally {
+      isRetryingBackend = false;
     }
   }
 
   async function handleBegin() {
     isCheckingConfig = true;
-    errorMessage = null;
+    actionError = null;
 
     try {
-      const backendPort = await getBackendPort();
-      const response = await fetch(`http://127.0.0.1:${backendPort}/config/status`);
+      let response: Response;
+      try {
+        const backendPort = await getBackendPort();
+        response = await fetch(`http://127.0.0.1:${backendPort}/config/status`);
+      } catch (err) {
+        backendError = extractErrorMessage(err, "Unable to reach the background engine.");
+        return;
+      }
+
+      backendError = null;
       if (!response.ok) {
-        throw new Error(`Config check failed with HTTP ${response.status}`);
+        actionError = `Config check failed with HTTP ${response.status}`;
+        return;
       }
 
       const data = (await response.json()) as ConfigStatusResponse;
@@ -90,7 +101,7 @@
         screen = "login";
       }
     } catch (err) {
-      errorMessage = extractErrorMessage(err, "Failed to check configuration");
+      actionError = extractErrorMessage(err, "Failed to check configuration");
     } finally {
       isCheckingConfig = false;
     }
@@ -146,17 +157,25 @@
     loginError = null;
 
     try {
-      const backendPort = await getBackendPort();
-      const response = await fetch(`http://127.0.0.1:${backendPort}/config`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          username: trimmedUsername,
-          password,
-          security_token: securityToken,
-        }),
-      });
+      let response: Response;
+      try {
+        const backendPort = await getBackendPort();
+        response = await fetch(`http://127.0.0.1:${backendPort}/config`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username: trimmedUsername,
+            password,
+            security_token: securityToken,
+          }),
+        });
+      } catch (err) {
+        backendError = extractErrorMessage(err, "Unable to reach the background engine.");
+        loginError = null;
+        return;
+      }
 
+      backendError = null;
       if (!response.ok) {
         throw new Error(await parseApiError(response));
       }
@@ -176,45 +195,40 @@
 
   async function handleExit() {
     isExiting = true;
-    errorMessage = null;
+    actionError = null;
 
     try {
       await invoke("exit_app");
     } catch (err) {
       isExiting = false;
-      errorMessage = extractErrorMessage(err, "Failed to exit app");
+      actionError = extractErrorMessage(err, "Failed to exit app");
     }
   }
 
-  $effect(() => {
+  onMount(() => {
     void checkBackendHealth();
-  });
-
-  const statusConfig = $derived.by(() => {
-    switch (status) {
-      case "connected":
-        return {
-          label: "SIDECAR AWAKE",
-          stampClass: "border-[#1E6B63] bg-[#E3F4F1] text-[#1E6B63]",
-          dotClass: "bg-[#2A8C82]",
-        };
-      case "error":
-        return {
-          label: "SIDECAR ASLEEP",
-          stampClass: "border-[#9E2A1C] bg-[#FDE8E5] text-[#9E2A1C]",
-          dotClass: "bg-[#E05A47]",
-        };
-      default:
-        return {
-          label: "WAKING SIDECAR...",
-          stampClass: "border-[#8A5A00] bg-[#FDF3D7] text-[#8A5A00]",
-          dotClass: "bg-[#F4B942] animate-pulse",
-        };
-    }
   });
 </script>
 
 <main class="paper-bg flex min-h-screen items-center justify-center p-6 text-[#1F1A17]">
+  {#snippet backendDownNotice()}
+    {#if backendError}
+      <div class="mt-4 border-2 border-[#9E2A1C] bg-[#FDE8E5] p-3 text-left text-xs text-[#9E2A1C]">
+        <div class="flex items-center justify-between gap-3">
+          <p class="font-typewriter font-bold uppercase">Background Engine Unavailable</p>
+          <button
+            type="button"
+            onclick={() => checkBackendHealth(true)}
+            disabled={isRetryingBackend}
+            class="ink-btn font-typewriter cursor-pointer bg-[#FFFDF8] px-2.5 py-1 text-[10px] font-bold tracking-wider text-[#9E2A1C] uppercase hover:bg-[#FAF4E8] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {isRetryingBackend ? "Retrying..." : "Retry"}
+          </button>
+        </div>
+        <p class="font-typewriter mt-1 break-words">{backendError}</p>
+      </div>
+    {/if}
+  {/snippet}
   {#if screen === "start"}
     <section class="ink-card w-full max-w-lg p-3">
       <div class="border border-dashed border-[#CBBBA0] p-7 text-center">
@@ -316,23 +330,12 @@
           </button>
         </div>
 
-        <div class="mt-6 flex items-center justify-between border-t border-dashed border-[#D8CCB8] pt-4 text-left">
-          <span class="font-typewriter text-[11px] tracking-wider text-[#6E6254] uppercase">
-            Engine Check
-          </span>
+        {@render backendDownNotice()}
 
-          <span
-            class={`font-typewriter inline-flex -rotate-1 items-center gap-2 border-2 px-2.5 py-0.5 text-[11px] font-bold tracking-wider uppercase ${statusConfig.stampClass}`}
-          >
-            <span class={`h-2 w-2 border border-[#1F1A17] ${statusConfig.dotClass}`}></span>
-            {statusConfig.label}
-          </span>
-        </div>
-
-        {#if errorMessage}
+        {#if actionError}
           <div class="mt-4 border-2 border-[#9E2A1C] bg-[#FDE8E5] p-3 text-left text-xs text-[#9E2A1C]">
             <p class="font-typewriter font-bold uppercase">Notice</p>
-            <p class="font-typewriter mt-1 break-words">{errorMessage}</p>
+            <p class="font-typewriter mt-1 break-words">{actionError}</p>
           </div>
         {/if}
       </div>
@@ -376,32 +379,28 @@
 
     <section class="ink-card w-full max-w-lg p-3">
       <div class="border border-dashed border-[#CBBBA0] p-6">
-        <div class="flex items-start justify-between gap-4 border-b-2 border-[#1F1A17] pb-4">
-          <div class="flex items-center gap-3">
-            <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-              <circle cx="16" cy="16" r="13" fill="#F4B942" stroke="#1F1A17" stroke-width="2" />
-              <path
-                d="M10 11 C15 13, 18 19, 22 21"
-                stroke="#FFF3C4"
-                stroke-width="2.5"
-                stroke-linecap="round"
-              />
-              <circle cx="11" cy="10" r="2" fill="#FFFDF8" />
-            </svg>
-            <div>
-              <h1 class="font-display text-2xl font-bold tracking-wide text-[#1F1A17]">Login</h1>
-              <p class="font-typewriter text-[11px] tracking-wider text-[#6E6254] uppercase">
-                Salesforce Credentials
-              </p>
-            </div>
+        <div class="flex items-center gap-3 border-b-2 border-[#1F1A17] pb-4">
+          <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <circle cx="16" cy="16" r="13" fill="#F4B942" stroke="#1F1A17" stroke-width="2" />
+            <path
+              d="M10 11 C15 13, 18 19, 22 21"
+              stroke="#FFF3C4"
+              stroke-width="2.5"
+              stroke-linecap="round"
+            />
+            <circle cx="11" cy="10" r="2" fill="#FFFDF8" />
+          </svg>
+          <div>
+            <h1 class="font-display text-2xl font-bold tracking-wide text-[#1F1A17]">Login</h1>
+            <p class="font-typewriter text-[11px] tracking-wider text-[#6E6254] uppercase">
+              Salesforce Credentials
+            </p>
           </div>
-
-          <span
-            class="font-typewriter inline-flex -rotate-1 items-center border-2 border-[#1F1A17] bg-[#FAF4E8] px-2.5 py-0.5 text-[11px] font-bold tracking-wider text-[#5C5044] uppercase"
-          >
-            First Run
-          </span>
         </div>
+
+        <p class="font-display mt-4 border-2 border-dashed border-[#CBBBA0] bg-[#FAF4E8] px-3.5 py-2.5 text-sm text-[#3F362E]">
+          There don't seem to be any Salesforce credentials saved yet — please add them now!
+        </p>
 
         <form onsubmit={handleLoginSubmit} class="mt-5 space-y-4">
           <div>
@@ -492,6 +491,8 @@
             </div>
           {/if}
 
+          {@render backendDownNotice()}
+
           <div class="mt-6 flex items-center justify-end gap-3 border-t border-dashed border-[#D8CCB8] pt-5">
             <button
               type="button"
@@ -516,85 +517,43 @@
   {:else}
     <section class="ink-card w-full max-w-lg p-3">
       <div class="border border-dashed border-[#CBBBA0] p-6">
-        <div class="flex items-start justify-between gap-4 border-b-2 border-[#1F1A17] pb-4">
-          <div class="flex items-center gap-3">
-            <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-              <circle cx="16" cy="16" r="13" fill="#2A8C82" stroke="#1F1A17" stroke-width="2" />
-              <path
-                d="M10 10 C15 14, 18 19, 22 22"
-                stroke="#AEE4DD"
-                stroke-width="2.5"
-                stroke-linecap="round"
-              />
-              <circle cx="11" cy="10" r="2" fill="#FFFDF8" />
-            </svg>
-            <div>
-              <h1 class="font-display text-2xl font-bold tracking-wide text-[#1F1A17]">MARBLES</h1>
-              <p class="font-typewriter text-[11px] tracking-wider text-[#6E6254] uppercase">
-                Sidecar Ledger
-              </p>
-            </div>
+        <div class="flex items-center gap-3 border-b-2 border-[#1F1A17] pb-4">
+          <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <circle cx="16" cy="16" r="13" fill="#2A8C82" stroke="#1F1A17" stroke-width="2" />
+            <path
+              d="M10 10 C15 14, 18 19, 22 22"
+              stroke="#AEE4DD"
+              stroke-width="2.5"
+              stroke-linecap="round"
+            />
+            <circle cx="11" cy="10" r="2" fill="#FFFDF8" />
+          </svg>
+          <div>
+            <h1 class="font-display text-2xl font-bold tracking-wide text-[#1F1A17]">MARBLES</h1>
+            <p class="font-typewriter text-[11px] tracking-wider text-[#6E6254] uppercase">
+              Lead Reassignment
+            </p>
           </div>
-
-          <span
-            class={`font-typewriter inline-flex -rotate-1 items-center gap-2 border-2 px-2.5 py-1 text-[11px] font-bold tracking-wider uppercase ${statusConfig.stampClass}`}
-          >
-            <span class={`h-2 w-2 border border-[#1F1A17] ${statusConfig.dotClass}`}></span>
-            {statusConfig.label}
-          </span>
         </div>
 
-        <div class="font-typewriter mt-5 border-2 border-[#1F1A17] bg-[#FAF4E8] p-4 text-xs">
-          <div class="flex items-center justify-between border-b border-dashed border-[#CBBBA0] py-2">
-            <span class="font-bold tracking-wider text-[#5C5044] uppercase">Endpoint</span>
-            <code class="font-bold text-[#1F1A17]">
-              {port !== null ? `127.0.0.1:${port}` : "—"}
-            </code>
-          </div>
-
-          <div class="flex items-center justify-between border-b border-dashed border-[#CBBBA0] py-2">
-            <span class="font-bold tracking-wider text-[#5C5044] uppercase">Service</span>
-            <span class="text-[#1F1A17]">{health?.service ?? "—"}</span>
-          </div>
-
-          <div
-            class={`flex items-center justify-between py-2 ${lastChecked ? "border-b border-dashed border-[#CBBBA0]" : ""}`}
-          >
-            <span class="font-bold tracking-wider text-[#5C5044] uppercase">Health</span>
-            <span class="text-[#1F1A17]">{health?.status ?? "—"}</span>
-          </div>
-
-          {#if lastChecked}
-            <div class="flex items-center justify-between py-2">
-              <span class="font-bold tracking-wider text-[#5C5044] uppercase">Checked</span>
-              <span class="text-[#1F1A17]">{lastChecked}</span>
-            </div>
-          {/if}
+        <div class="mt-5 border-2 border-dashed border-[#CBBBA0] bg-[#FAF4E8] p-5 text-center">
+          <p class="font-typewriter text-xs font-bold tracking-wider text-[#5C5044] uppercase">
+            Credentials Saved
+          </p>
+          <p class="font-display mt-2 text-sm text-[#3F362E]">
+            Your Salesforce credentials are saved. Lead reassignment tools will appear here.
+          </p>
         </div>
 
-        {#if errorMessage}
-          <div class="mt-4 border-2 border-[#9E2A1C] bg-[#FDE8E5] p-3 text-xs text-[#9E2A1C]">
-            <p class="font-typewriter font-bold uppercase">Backend Connection Error</p>
-            <p class="font-typewriter mt-1 break-words">{errorMessage}</p>
-          </div>
-        {/if}
+        {@render backendDownNotice()}
 
-        <div class="mt-6 flex items-center justify-between gap-4">
+        <div class="mt-6 flex items-center justify-start">
           <button
             type="button"
             onclick={() => (screen = "start")}
             class="ink-btn font-typewriter cursor-pointer bg-[#FFFDF8] px-4 py-2 text-xs font-bold tracking-wider text-[#1F1A17] uppercase hover:bg-[#FAF4E8]"
           >
             ← Back
-          </button>
-
-          <button
-            type="button"
-            onclick={checkBackendHealth}
-            disabled={status === "connecting"}
-            class="ink-btn font-typewriter cursor-pointer bg-[#2A8C82] px-4 py-2 text-xs font-bold tracking-wider text-[#FFFDF8] uppercase hover:bg-[#23776E] disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {status === "connecting" ? "Checking..." : "Refresh Health"}
           </button>
         </div>
       </div>
