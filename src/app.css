@@ -37,3 +37,21 @@
   transform: translate(2px, 2px);
   box-shadow: 2px 2px 0px #1f1a17;
 }
+
+.ink-input {
+  border-radius: 0;
+  border: 2px solid #1f1a17;
+  background-color: #faf4e8;
+  transition: box-shadow 120ms ease, background-color 120ms ease;
+}
+
+.ink-input:focus {
+  background-color: #fffdf8;
+  outline: none;
+  box-shadow: 3px 3px 0px #1f1a17;
+}
+
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear {
+  display: none;
+}
