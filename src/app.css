@@ -1,0 +1,39 @@
+@import "tailwindcss";
+
+.paper-bg {
+  background-color: #faf4e8;
+  background-image: radial-gradient(#d8ccb8 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.font-display {
+  font-family: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+}
+
+.font-typewriter {
+  font-family: "Courier New", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.ink-card {
+  border-radius: 0;
+  border: 2px solid #1f1a17;
+  background-color: #fffdf8;
+  box-shadow: 6px 6px 0px #1f1a17;
+}
+
+.ink-btn {
+  border-radius: 0;
+  border: 2px solid #1f1a17;
+  box-shadow: 4px 4px 0px #1f1a17;
+  transition: transform 120ms ease, box-shadow 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.ink-btn:hover:not(:disabled) {
+  transform: translate(-2px, -2px);
+  box-shadow: 6px 6px 0px #1f1a17;
+}
+
+.ink-btn:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 2px 2px 0px #1f1a17;
+}

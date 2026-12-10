@@ -1,0 +1,14 @@
+[project]
+name = "marbles-backend"
+version = "0.1.0"
+description = "Self-contained FastAPI sidecar service for MARBLES"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "fastapi>=0.115,<1.0",
+    "uvicorn>=0.32,<1.0",
+]
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.11,<7.0",
+]

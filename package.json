@@ -1,0 +1,30 @@
+{
+  "name": "marbles-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:web": "vite",
+    "build:web": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "build:sidecar": "node -e \"const { spawnSync } = require('child_process'); for (const cmd of ['python3', 'python']) { const r = spawnSync(cmd, ['scripts/build_sidecar.py'], { stdio: 'inherit' }); if (!r.error) process.exit(r.status ?? 1); } console.error('Python interpreter not found'); process.exit(1);\"",
+    "dev": "tauri dev",
+    "build": "npm run build:sidecar && tauri build",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-shell": "^2"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^5",
+    "@tailwindcss/vite": "^4",
+    "@tauri-apps/cli": "^2",
+    "svelte": "^5",
+    "svelte-check": "^4",
+    "tailwindcss": "^4",
+    "tslib": "^2",
+    "typescript": "^5.7",
+    "vite": "^6"
+  }
+}

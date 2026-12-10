@@ -1,0 +1,28 @@
+
+# Node / Bun / Vite
+node_modules/
+dist/
+.vite/
+*.local
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+backend/build/
+backend/dist/
+*.spec
+
+# OS and Editor artifacts
+.DS_Store
+Thumbs.db
+.env
+.vscode/
+.idea/
