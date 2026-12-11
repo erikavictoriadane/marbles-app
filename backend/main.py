@@ -10,6 +10,11 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ValidationInfo, field_validator
 
+try:
+    from .salesforce import authenticate
+except ImportError:
+    from salesforce import authenticate
+
 CONFIG_FILENAME = ".marbles.conf"
 
 app = FastAPI(title="MARBLES Sidecar")
@@ -47,6 +52,47 @@ def _format_env_value(value: str) -> str:
         return f"'{value}'"
     escaped = value.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
+
+
+def _parse_env_value(raw: str) -> str:
+    """Parse a .env value formatted by _format_env_value back to its literal string."""
+    stripped = raw.strip()
+    if len(stripped) >= 2 and stripped[0] == "'" and stripped[-1] == "'":
+        return stripped[1:-1]
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        inner = stripped[1:-1]
+        chars: list[str] = []
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\" and i + 1 < len(inner) and inner[i + 1] in ("\\", '"'):
+                chars.append(inner[i + 1])
+                i += 2
+            else:
+                chars.append(ch)
+                i += 1
+        return "".join(chars)
+    return stripped
+
+
+def load_config(config_path: Path | None = None) -> dict[str, str]:
+    """Load key-value pairs from ~/.marbles.conf (or the given path)."""
+    target = config_path or get_config_path()
+    content = target.read_text(encoding="utf-8")
+    parsed: dict[str, str] = {}
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("export "):
+            stripped = stripped[len("export "):].lstrip()
+        if "=" not in stripped:
+            continue
+        key, raw_val = stripped.split("=", 1)
+        cleaned_key = key.strip()
+        if cleaned_key:
+            parsed[cleaned_key] = _parse_env_value(raw_val)
+    return parsed
 
 
 class SalesforceConfigRequest(BaseModel):
@@ -115,6 +161,36 @@ def save_config(payload: SalesforceConfigRequest) -> dict[str, bool | str]:
         ) from exc
 
     return {"status": "ok", "exists": True, "path": str(config_path)}
+
+
+@app.post("/authenticate")
+def authenticate_config() -> dict[str, bool]:
+    """Load credentials from ~/.marbles.conf and verify them via authenticate()."""
+    try:
+        config = load_config()
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=f"{CONFIG_FILENAME} not found",
+        ) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to read {CONFIG_FILENAME}: {exc}",
+        ) from exc
+
+    username = config.get("SALESFORCE_USERNAME", "")
+    password = config.get("SALESFORCE_PASSWORD", "")
+    security_token = config.get("SALESFORCE_SECURITY_TOKEN", "")
+
+    if not authenticate(
+        username=username,
+        password=password,
+        security_token=security_token,
+    ):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    return {"authenticated": True}
 
 
 def _start_stdin_watcher() -> None:

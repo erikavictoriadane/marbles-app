@@ -12,11 +12,20 @@
     path: string;
   }
 
+  interface AuthenticateResponse {
+    authenticated: boolean;
+  }
+
+  type AuthResult =
+    | { ok: true }
+    | { ok: false; kind: "invalid" | "missing" | "network" | "error"; message: string };
+
   type Screen = "start" | "login" | "workspace";
 
   let screen = $state<Screen>("start");
   let isExiting = $state(false);
   let isCheckingConfig = $state(false);
+  let beginStatus = $state<"Checking..." | "Authenticating...">("Checking...");
   let port: number | null = null;
   let backendError = $state<string | null>(null);
   let actionError = $state<string | null>(null);
@@ -28,7 +37,10 @@
   let showPassword = $state(false);
   let showSecurityToken = $state(false);
   let isSavingConfig = $state(false);
+  let loginSubmitStatus = $state<"Saving..." | "Authenticating...">("Saving...");
+  let loginReason = $state<"missing" | "invalid">("missing");
   let loginError = $state<string | null>(null);
+  let loginErrorTitle = $state("Unable to Save Credentials");
 
   function extractErrorMessage(err: unknown, fallback: string): string {
     if (err instanceof Error) return err.message;
@@ -71,14 +83,47 @@
     }
   }
 
+  async function runAuthenticate(backendPort: number): Promise<AuthResult> {
+    let response: Response;
+    try {
+      response = await fetch(`http://127.0.0.1:${backendPort}/authenticate`, {
+        method: "POST",
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        kind: "network",
+        message: extractErrorMessage(err, "Unable to reach the background engine."),
+      };
+    }
+
+    if (response.status === 401) {
+      return { ok: false, kind: "invalid", message: await parseApiError(response) };
+    }
+    if (response.status === 404) {
+      return { ok: false, kind: "missing", message: await parseApiError(response) };
+    }
+    if (!response.ok) {
+      return { ok: false, kind: "error", message: await parseApiError(response) };
+    }
+
+    const data = (await response.json()) as AuthenticateResponse;
+    if (data.authenticated === true) {
+      return { ok: true };
+    }
+    return { ok: false, kind: "invalid", message: "Invalid credentials" };
+  }
+
   async function handleBegin() {
     isCheckingConfig = true;
+    beginStatus = "Checking...";
     actionError = null;
 
     try {
+      let backendPort: number;
       let response: Response;
       try {
-        const backendPort = await getBackendPort();
+        backendPort = await getBackendPort();
         response = await fetch(`http://127.0.0.1:${backendPort}/config/status`);
       } catch (err) {
         backendError = extractErrorMessage(err, "Unable to reach the background engine.");
@@ -92,23 +137,51 @@
       }
 
       const data = (await response.json()) as ConfigStatusResponse;
-      if (data.exists) {
-        screen = "workspace";
-      } else {
+      if (!data.exists) {
+        loginReason = "missing";
         loginError = null;
         showPassword = false;
         showSecurityToken = false;
         screen = "login";
+        return;
+      }
+
+      beginStatus = "Authenticating...";
+      const auth = await runAuthenticate(backendPort);
+      if (auth.ok) {
+        screen = "workspace";
+      } else if (auth.kind === "invalid") {
+        loginReason = "invalid";
+        username = "";
+        password = "";
+        securityToken = "";
+        loginError = null;
+        showPassword = false;
+        showSecurityToken = false;
+        screen = "login";
+      } else if (auth.kind === "missing") {
+        loginReason = "missing";
+        loginError = null;
+        showPassword = false;
+        showSecurityToken = false;
+        screen = "login";
+      } else if (auth.kind === "network") {
+        backendError = auth.message;
+      } else {
+        actionError = auth.message;
       }
     } catch (err) {
       actionError = extractErrorMessage(err, "Failed to check configuration");
     } finally {
       isCheckingConfig = false;
+      beginStatus = "Checking...";
     }
   }
 
   function handleLoginBack() {
     loginError = null;
+    password = "";
+    securityToken = "";
     showPassword = false;
     showSecurityToken = false;
     screen = "start";
@@ -141,25 +214,30 @@
 
     const trimmedUsername = username.trim();
     if (!trimmedUsername) {
+      loginErrorTitle = "Unable to Save Credentials";
       loginError = "Please enter your Salesforce username.";
       return;
     }
     if (!password.trim()) {
+      loginErrorTitle = "Unable to Save Credentials";
       loginError = "Please enter your Salesforce password.";
       return;
     }
     if (!securityToken.trim()) {
+      loginErrorTitle = "Unable to Save Credentials";
       loginError = "Please enter your Salesforce security token.";
       return;
     }
 
     isSavingConfig = true;
+    loginSubmitStatus = "Saving...";
     loginError = null;
 
     try {
+      let backendPort: number;
       let response: Response;
       try {
-        const backendPort = await getBackendPort();
+        backendPort = await getBackendPort();
         response = await fetch(`http://127.0.0.1:${backendPort}/config`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -177,19 +255,37 @@
 
       backendError = null;
       if (!response.ok) {
-        throw new Error(await parseApiError(response));
+        loginErrorTitle = "Unable to Save Credentials";
+        loginError = await parseApiError(response);
+        return;
       }
 
-      password = "";
-      securityToken = "";
-      showPassword = false;
-      showSecurityToken = false;
-      loginError = null;
-      screen = "workspace";
+      loginSubmitStatus = "Authenticating...";
+      const auth = await runAuthenticate(backendPort);
+      if (auth.ok) {
+        password = "";
+        securityToken = "";
+        showPassword = false;
+        showSecurityToken = false;
+        loginError = null;
+        loginReason = "missing";
+        screen = "workspace";
+      } else if (auth.kind === "invalid") {
+        loginReason = "invalid";
+        loginError = null;
+      } else if (auth.kind === "network") {
+        backendError = auth.message;
+        loginError = null;
+      } else {
+        loginErrorTitle = "Authentication Error";
+        loginError = auth.message;
+      }
     } catch (err) {
+      loginErrorTitle = "Unable to Save Credentials";
       loginError = extractErrorMessage(err, "Failed to save Salesforce credentials");
     } finally {
       isSavingConfig = false;
+      loginSubmitStatus = "Saving...";
     }
   }
 
@@ -317,7 +413,7 @@
             disabled={isCheckingConfig || isExiting}
             class="ink-btn font-typewriter cursor-pointer bg-[#F4B942] px-5 py-3 text-sm font-bold tracking-wider text-[#1F1A17] uppercase hover:bg-[#F7C762] disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {isCheckingConfig ? "Checking..." : "Begin"}
+            {isCheckingConfig ? beginStatus : "Begin"}
           </button>
 
           <button
@@ -398,9 +494,21 @@
           </div>
         </div>
 
-        <p class="font-display mt-4 border-2 border-dashed border-[#CBBBA0] bg-[#FAF4E8] px-3.5 py-2.5 text-sm text-[#3F362E]">
-          There don't seem to be any Salesforce credentials saved yet — please add them now!
-        </p>
+        {#if loginReason === "invalid"}
+          <div
+            role="alert"
+            class="mt-4 border-2 border-[#9E2A1C] bg-[#FDE8E5] px-3.5 py-2.5 text-left text-xs text-[#9E2A1C]"
+          >
+            <p class="font-typewriter font-bold uppercase">Invalid Credentials</p>
+            <p class="font-typewriter mt-1">
+              Invalid credentials. Please re-enter your Salesforce credentials to update your saved configuration.
+            </p>
+          </div>
+        {:else}
+          <p class="font-display mt-4 border-2 border-dashed border-[#CBBBA0] bg-[#FAF4E8] px-3.5 py-2.5 text-sm text-[#3F362E]">
+            There don't seem to be any Salesforce credentials saved yet — please add them now!
+          </p>
+        {/if}
 
         <form onsubmit={handleLoginSubmit} class="mt-5 space-y-4">
           <div>
@@ -486,7 +594,7 @@
 
           {#if loginError}
             <div class="border-2 border-[#9E2A1C] bg-[#FDE8E5] p-3 text-xs text-[#9E2A1C]">
-              <p class="font-typewriter font-bold uppercase">Unable to Save Credentials</p>
+              <p class="font-typewriter font-bold uppercase">{loginErrorTitle}</p>
               <p class="font-typewriter mt-1 break-words">{loginError}</p>
             </div>
           {/if}
@@ -508,7 +616,7 @@
               disabled={isSavingConfig}
               class="ink-btn font-typewriter cursor-pointer bg-[#F4B942] px-5 py-2 text-xs font-bold tracking-wider text-[#1F1A17] uppercase hover:bg-[#F7C762] disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {isSavingConfig ? "Saving..." : "Continue"}
+              {isSavingConfig ? loginSubmitStatus : "Continue"}
             </button>
           </div>
         </form>
@@ -538,10 +646,10 @@
 
         <div class="mt-5 border-2 border-dashed border-[#CBBBA0] bg-[#FAF4E8] p-5 text-center">
           <p class="font-typewriter text-xs font-bold tracking-wider text-[#5C5044] uppercase">
-            Credentials Saved
+            Authenticated
           </p>
           <p class="font-display mt-2 text-sm text-[#3F362E]">
-            Your Salesforce credentials are saved. Lead reassignment tools will appear here.
+            Your Salesforce credentials are verified. Lead reassignment tools will appear here.
           </p>
         </div>
 
