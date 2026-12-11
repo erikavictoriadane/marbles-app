@@ -55,3 +55,36 @@ input[type="password"]::-ms-reveal,
 input[type="password"]::-ms-clear {
   display: none;
 }
+
+@keyframes marble-bounce {
+  0%,
+  80%,
+  100% {
+    transform: translateY(0);
+  }
+  40% {
+    transform: translateY(-10px);
+  }
+}
+
+.marble-dot {
+  animation: marble-bounce 1.2s ease-in-out infinite;
+}
+
+.marble-dot-1 {
+  animation-delay: 0s;
+}
+
+.marble-dot-2 {
+  animation-delay: 0.16s;
+}
+
+.marble-dot-3 {
+  animation-delay: 0.32s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .marble-dot {
+    animation: none;
+  }
+}

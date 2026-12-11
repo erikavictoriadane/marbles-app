@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
+  import LeadReassignmentWorkspace from "./components/LeadReassignmentWorkspace.svelte";
 
   interface HealthResponse {
     status: string;
@@ -16,11 +17,17 @@
     authenticated: boolean;
   }
 
+  interface SalesRepsResponse {
+    sales_reps: string[];
+  }
+
   type AuthResult =
     | { ok: true }
     | { ok: false; kind: "invalid" | "missing" | "network" | "error"; message: string };
 
-  type Screen = "start" | "login" | "workspace";
+  type Screen = "start" | "login" | "loading" | "workspace";
+
+  const SALES_REPS_TIMEOUT_MS = 15_000;
 
   let screen = $state<Screen>("start");
   let isExiting = $state(false);
@@ -41,6 +48,12 @@
   let loginReason = $state<"missing" | "invalid">("missing");
   let loginError = $state<string | null>(null);
   let loginErrorTitle = $state("Unable to Save Credentials");
+
+  let salesReps = $state<string[]>([]);
+  let loadingError = $state<string | null>(null);
+  let isLoadingTimeout = $state(false);
+  let activeSalesRepsController: AbortController | null = null;
+  let salesRepsRequestId = 0;
 
   function extractErrorMessage(err: unknown, fallback: string): string {
     if (err instanceof Error) return err.message;
@@ -149,7 +162,7 @@
       beginStatus = "Authenticating...";
       const auth = await runAuthenticate(backendPort);
       if (auth.ok) {
-        screen = "workspace";
+        void loadSalesReps(backendPort);
       } else if (auth.kind === "invalid") {
         loginReason = "invalid";
         username = "";
@@ -269,7 +282,7 @@
         showSecurityToken = false;
         loginError = null;
         loginReason = "missing";
-        screen = "workspace";
+        void loadSalesReps(backendPort);
       } else if (auth.kind === "invalid") {
         loginReason = "invalid";
         loginError = null;
@@ -289,6 +302,82 @@
     }
   }
 
+  function handleReturnToStart() {
+    salesRepsRequestId += 1;
+    if (activeSalesRepsController) {
+      activeSalesRepsController.abort();
+      activeSalesRepsController = null;
+    }
+    loadingError = null;
+    isLoadingTimeout = false;
+    salesReps = [];
+    actionError = null;
+    screen = "start";
+  }
+
+  async function loadSalesReps(backendPort: number) {
+    if (activeSalesRepsController) {
+      activeSalesRepsController.abort();
+    }
+    const requestId = ++salesRepsRequestId;
+    salesReps = [];
+    loadingError = null;
+    isLoadingTimeout = false;
+    backendError = null;
+    screen = "loading";
+
+    const controller = new AbortController();
+    activeSalesRepsController = controller;
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, SALES_REPS_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(`http://127.0.0.1:${backendPort}/sales-reps`, {
+        signal: controller.signal,
+      });
+      if (requestId !== salesRepsRequestId) {
+        return;
+      }
+      if (!response.ok) {
+        isLoadingTimeout = false;
+        loadingError = await parseApiError(response);
+        return;
+      }
+
+      const data = (await response.json()) as SalesRepsResponse;
+      if (requestId !== salesRepsRequestId) {
+        return;
+      }
+      if (!Array.isArray(data.sales_reps)) {
+        throw new Error("Received an unexpected sales reps response format.");
+      }
+
+      salesReps = data.sales_reps;
+      screen = "workspace";
+    } catch (err) {
+      if (requestId !== salesRepsRequestId) {
+        return;
+      }
+      if (timedOut) {
+        isLoadingTimeout = true;
+        loadingError = "Timeout reached. Retrieving sales reps took longer than 15 seconds.";
+      } else if (err instanceof DOMException && err.name === "AbortError") {
+        // Ignore manual cancellation (e.g., returning to start screen or unmount).
+      } else {
+        isLoadingTimeout = false;
+        loadingError = extractErrorMessage(err, "Unable to retrieve sales reps.");
+      }
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (activeSalesRepsController === controller) {
+        activeSalesRepsController = null;
+      }
+    }
+  }
+
   async function handleExit() {
     isExiting = true;
     actionError = null;
@@ -303,6 +392,11 @@
 
   onMount(() => {
     void checkBackendHealth();
+    return () => {
+      salesRepsRequestId += 1;
+      activeSalesRepsController?.abort();
+      activeSalesRepsController = null;
+    };
   });
 </script>
 
@@ -622,15 +716,15 @@
         </form>
       </div>
     </section>
-  {:else}
+  {:else if screen === "loading"}
     <section class="ink-card w-full max-w-lg p-3">
       <div class="border border-dashed border-[#CBBBA0] p-6">
         <div class="flex items-center gap-3 border-b-2 border-[#1F1A17] pb-4">
           <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-            <circle cx="16" cy="16" r="13" fill="#2A8C82" stroke="#1F1A17" stroke-width="2" />
+            <circle cx="16" cy="16" r="13" fill="#E05A47" stroke="#1F1A17" stroke-width="2" />
             <path
               d="M10 10 C15 14, 18 19, 22 22"
-              stroke="#AEE4DD"
+              stroke="#FFD1C9"
               stroke-width="2.5"
               stroke-linecap="round"
             />
@@ -639,32 +733,73 @@
           <div>
             <h1 class="font-display text-2xl font-bold tracking-wide text-[#1F1A17]">MARBLES</h1>
             <p class="font-typewriter text-[11px] tracking-wider text-[#6E6254] uppercase">
-              Lead Reassignment
+              Preparing Workspace
             </p>
           </div>
         </div>
 
-        <div class="mt-5 border-2 border-dashed border-[#CBBBA0] bg-[#FAF4E8] p-5 text-center">
-          <p class="font-typewriter text-xs font-bold tracking-wider text-[#5C5044] uppercase">
-            Authenticated
-          </p>
-          <p class="font-display mt-2 text-sm text-[#3F362E]">
-            Your Salesforce credentials are verified. Lead reassignment tools will appear here.
-          </p>
-        </div>
-
-        {@render backendDownNotice()}
-
-        <div class="mt-6 flex items-center justify-start">
-          <button
-            type="button"
-            onclick={() => (screen = "start")}
-            class="ink-btn font-typewriter cursor-pointer bg-[#FFFDF8] px-4 py-2 text-xs font-bold tracking-wider text-[#1F1A17] uppercase hover:bg-[#FAF4E8]"
+        {#if !loadingError}
+          <div
+            role="status"
+            aria-live="polite"
+            class="mt-5 border-2 border-dashed border-[#CBBBA0] bg-[#FAF4E8] px-5 py-8 text-center"
           >
-            ← Back
-          </button>
-        </div>
+            <div class="mb-5 flex justify-center gap-4" aria-hidden="true">
+              <svg width="28" height="28" viewBox="0 0 32 32" fill="none" class="marble-dot marble-dot-1">
+                <circle cx="16" cy="16" r="13" fill="#2A8C82" stroke="#1F1A17" stroke-width="2" />
+                <path d="M10 11 C15 13, 18 19, 22 21" stroke="#AEE4DD" stroke-width="2.5" stroke-linecap="round" />
+                <circle cx="11" cy="10" r="2" fill="#FFFDF8" />
+              </svg>
+              <svg width="28" height="28" viewBox="0 0 32 32" fill="none" class="marble-dot marble-dot-2">
+                <circle cx="16" cy="16" r="13" fill="#F4B942" stroke="#1F1A17" stroke-width="2" />
+                <path d="M10 11 C15 13, 18 19, 22 21" stroke="#FFF3C4" stroke-width="2.5" stroke-linecap="round" />
+                <circle cx="11" cy="10" r="2" fill="#FFFDF8" />
+              </svg>
+              <svg width="28" height="28" viewBox="0 0 32 32" fill="none" class="marble-dot marble-dot-3">
+                <circle cx="16" cy="16" r="13" fill="#E05A47" stroke="#1F1A17" stroke-width="2" />
+                <path d="M10 11 C15 13, 18 19, 22 21" stroke="#FFD1C9" stroke-width="2.5" stroke-linecap="round" />
+                <circle cx="11" cy="10" r="2" fill="#FFFDF8" />
+              </svg>
+            </div>
+
+            <p class="font-typewriter text-xs font-bold tracking-wider text-[#1F1A17] uppercase">
+              Retrieving Sales Reps...
+            </p>
+            <p class="font-display mt-2 text-sm italic text-[#5C5044]">
+              Gathering your Salesforce roster before opening the workspace.
+            </p>
+          </div>
+        {:else}
+          <div
+            role="alert"
+            class="mt-5 border-2 border-[#9E2A1C] bg-[#FDE8E5] p-4 text-left text-xs text-[#9E2A1C]"
+          >
+            <p class="font-typewriter font-bold uppercase">
+              {isLoadingTimeout ? "Timeout Reached" : "Unable to Retrieve Sales Reps"}
+            </p>
+            <p class="font-typewriter mt-1.5 break-words">{loadingError}</p>
+          </div>
+
+          <div class="mt-6 flex items-center justify-end border-t border-dashed border-[#D8CCB8] pt-5">
+            <button
+              type="button"
+              onclick={handleReturnToStart}
+              class="ink-btn font-typewriter cursor-pointer bg-[#F4B942] px-5 py-2.5 text-xs font-bold tracking-wider text-[#1F1A17] uppercase hover:bg-[#F7C762]"
+            >
+              Return to Start Screen
+            </button>
+          </div>
+        {/if}
       </div>
     </section>
+  {:else}
+    <LeadReassignmentWorkspace
+      {salesReps}
+      {getBackendPort}
+      {parseApiError}
+      onBack={handleReturnToStart}
+      onBackendError={(msg) => (backendError = msg)}
+      backendNotice={backendDownNotice}
+    />
   {/if}
 </main>

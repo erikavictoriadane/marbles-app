@@ -5,19 +5,24 @@ import socket
 import sys
 import threading
 
+from typing import Any
+
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ValidationInfo, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 try:
-    from .salesforce import authenticate
+    from .salesforce import apply, authenticate, export_as_csv, retrieve_sales_reps, submit
 except ImportError:
-    from salesforce import authenticate
+    from salesforce import apply, authenticate, export_as_csv, retrieve_sales_reps, submit
 
 CONFIG_FILENAME = ".marbles.conf"
 
 app = FastAPI(title="MARBLES Sidecar")
+app.state.authenticated = False
+app.state.sales_reps = {}
+app.state.pending_reassignment = None
 
 app.add_middleware(
     CORSMiddleware,
@@ -166,6 +171,10 @@ def save_config(payload: SalesforceConfigRequest) -> dict[str, bool | str]:
 @app.post("/authenticate")
 def authenticate_config() -> dict[str, bool]:
     """Load credentials from ~/.marbles.conf and verify them via authenticate()."""
+    app.state.authenticated = False
+    app.state.sales_reps = {}
+    app.state.pending_reassignment = None
+
     try:
         config = load_config()
     except FileNotFoundError as exc:
@@ -190,7 +199,166 @@ def authenticate_config() -> dict[str, bool]:
     ):
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
+    app.state.authenticated = True
     return {"authenticated": True}
+
+
+@app.get("/sales-reps")
+def get_sales_reps() -> dict[str, list[str]]:
+    """Fetch sales reps via retrieve_sales_reps(), store {name: user_id} in app state, and return names."""
+    if not getattr(app.state, "authenticated", False):
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    sales_reps = retrieve_sales_reps()
+    app.state.sales_reps = sales_reps
+    app.state.pending_reassignment = None
+    return {"sales_reps": list(sales_reps.keys())}
+
+
+class CurrentOwnerEntry(BaseModel):
+    """Source rep entry specifying how many leads to reassign (positive integer or '*')."""
+
+    rep: str
+    num_leads: str
+
+    @field_validator("rep")
+    @classmethod
+    def validate_rep(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Source sales rep is required")
+        return cleaned
+
+    @field_validator("num_leads", mode="before")
+    @classmethod
+    def validate_num_leads(cls, value: Any) -> str:
+        cleaned = str(value).strip()
+        if cleaned == "*":
+            return "*"
+        if not cleaned.isdigit():
+            raise ValueError("Num Leads must be a positive integer greater than 0 or '*'")
+        parsed = int(cleaned)
+        if parsed <= 0:
+            raise ValueError("Num Leads must be greater than 0")
+        return str(parsed)
+
+
+class NewOwnerEntry(BaseModel):
+    """Receiving rep entry specifying optional integer ratio weight (> 0)."""
+
+    rep: str
+    weight: int = 1
+
+    @field_validator("rep")
+    @classmethod
+    def validate_rep(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Receiving sales rep is required")
+        return cleaned
+
+    @field_validator("weight")
+    @classmethod
+    def validate_weight(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("Ratio Weight must be an integer greater than 0")
+        return value
+
+
+class ReassignmentSubmitRequest(BaseModel):
+    """Payload for calculating a lead reassignment distribution plan."""
+
+    current_owners: list[CurrentOwnerEntry] = Field(min_length=1)
+    new_owners: list[NewOwnerEntry] = Field(min_length=1)
+    use_custom_weights: bool = False
+
+
+@app.post("/reassignment/submit")
+def submit_reassignment(payload: ReassignmentSubmitRequest) -> dict[str, Any]:
+    """Validate groups, compute lead distribution via submit(), and store pending plan."""
+    if not getattr(app.state, "authenticated", False):
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    sales_reps: dict[str, int] = getattr(app.state, "sales_reps", {})
+    if not sales_reps:
+        raise HTTPException(status_code=400, detail="Sales reps have not been loaded yet")
+
+    current_reps: list[str] = []
+    seen_current: set[str] = set()
+    for entry in payload.current_owners:
+        if entry.rep not in sales_reps:
+            raise HTTPException(status_code=400, detail=f"Unknown sales rep: {entry.rep}")
+        if entry.rep in seen_current:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Duplicate sales rep in current group: {entry.rep}",
+            )
+        seen_current.add(entry.rep)
+        current_reps.append(entry.rep)
+
+    seen_new: set[str] = set()
+    for entry in payload.new_owners:
+        if entry.rep not in sales_reps:
+            raise HTTPException(status_code=400, detail=f"Unknown sales rep: {entry.rep}")
+        if entry.rep in seen_new:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Duplicate sales rep in receiving group: {entry.rep}",
+            )
+        seen_new.add(entry.rep)
+
+    overlap = [rep for rep in current_reps if rep in seen_new]
+    if overlap:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "A sales rep cannot be in both the current and receiving groups: "
+                + ", ".join(overlap)
+            ),
+        )
+
+    plan = submit(
+        current_owners=[entry.model_dump() for entry in payload.current_owners],
+        new_owners=[entry.model_dump() for entry in payload.new_owners],
+        sales_reps=sales_reps,
+        use_custom_weights=payload.use_custom_weights,
+    )
+    app.state.pending_reassignment = plan
+    return plan
+
+
+@app.post("/reassignment/export-csv")
+def export_reassignment_csv() -> dict[str, bool | str]:
+    """Export the reassignment plan to Downloads as reassigned_leads_ddmmyyyy.csv."""
+    if not getattr(app.state, "authenticated", False):
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    plan = getattr(app.state, "pending_reassignment", None)
+    try:
+        output_path = export_as_csv(plan)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to write CSV to Downloads folder: {exc}",
+        ) from exc
+
+    return {
+        "exported": True,
+        "filename": output_path.name,
+        "path": str(output_path),
+    }
+
+
+@app.post("/reassignment/apply")
+def apply_reassignment() -> dict[str, bool]:
+    """Apply the pending lead reassignment plan via stubbed apply()."""
+    if not getattr(app.state, "authenticated", False):
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    plan = getattr(app.state, "pending_reassignment", None)
+    applied = bool(apply(plan))
+    app.state.pending_reassignment = None
+    return {"applied": applied}
 
 
 def _start_stdin_watcher() -> None:
