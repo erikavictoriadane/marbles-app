@@ -1,58 +1,122 @@
-"""Stubbed Salesforce/MARBLES backend operations.
+"""Salesforce/MARBLES backend operations.
 
-Replace stubbed functions here with real Salesforce API integrations later.
+`authenticate()` and `retrieve_sales_reps()` connect to Salesforce via
+`simple_salesforce`; remaining operations are stubbed and will be replaced
+with real Salesforce integrations.
 """
 
 from datetime import datetime
 import os
 from pathlib import Path
 import sys
-import time
 from typing import Any
 
-STUB_USERNAME = "user"
-STUB_PASSWORD = "password"
-STUB_SECURITY_TOKEN = "token123"
+import requests
+from simple_salesforce import Salesforce, SalesforceAuthenticationFailed
+from simple_salesforce.exceptions import SalesforceError, SalesforceExpiredSession
 
-STUB_SALES_REPS: dict[str, int] = {
-    "Joe": 18367284,
-    "Tom": 73462894,
-    "Mykal": 12345678,
-    "Jennifer": 27464048,
-}
-STUB_SALES_REPS_DELAY_SECONDS = 2.0
+SALESFORCE_DOMAIN = "login"
+SALES_REP_ROLES: tuple[str, ...] = (
+    "WebMD Agent 1 - Sales",
+    "Manager - Sales",
+)
+
+
+class SalesforceConnectionError(RuntimeError):
+    """Raised when the Salesforce login endpoint cannot be reached."""
+
+
+class SalesforceQueryError(RuntimeError):
+    """Raised when a Salesforce SOQL query fails."""
+
+
+_sf_client: Salesforce | None = None
+
 STUB_DEFAULT_LEADS = 1024
-STUB_REP_LEADS: dict[str, int] = {
-    name: STUB_DEFAULT_LEADS for name in STUB_SALES_REPS
-}
+STUB_REP_LEADS: dict[str, int] = {}
+
+
+def get_salesforce_client() -> Salesforce | None:
+    """Return the active authenticated Salesforce client, if any."""
+    return _sf_client
+
+
+def clear_salesforce_client() -> None:
+    """Clear any cached Salesforce client."""
+    global _sf_client
+    _sf_client = None
 
 
 def authenticate(username: str, password: str, security_token: str) -> bool:
-    """Verify Salesforce credentials (stubbed implementation).
+    """Verify Salesforce credentials by connecting via simple_salesforce."""
+    global _sf_client
+    clear_salesforce_client()
 
-    Returns True only when username, password, and security_token match the
-    hardcoded stub values. Replace with real Salesforce authentication later.
+    cleaned_username = username.strip()
+    if not all([cleaned_username, password, security_token]):
+        return False
+
+    try:
+        client = Salesforce(
+            username=cleaned_username,
+            password=password,
+            security_token=security_token,
+            domain=SALESFORCE_DOMAIN,
+        )
+    except SalesforceAuthenticationFailed:
+        return False
+    except requests.exceptions.RequestException as exc:
+        raise SalesforceConnectionError(f"Unable to reach Salesforce: {exc}") from exc
+
+    _sf_client = client
+    return True
+
+
+def retrieve_sales_reps(sf_client: Salesforce | None = None) -> dict[str, str]:
+    """Retrieve Salesforce sales reps mapped to user IDs via SOQL.
+
+    Queries both active and inactive users whose UserRole.Name is in
+    SALES_REP_ROLES, ordering active users first so active reps retain their
+    plain display name and any duplicate names are disambiguated with their ID.
+    Also resets stubbed lead counts to STUB_DEFAULT_LEADS for pending stubbed
+    reassignment calculations.
     """
-    return (
-        username == STUB_USERNAME
-        and password == STUB_PASSWORD
-        and security_token == STUB_SECURITY_TOKEN
+    client = sf_client or get_salesforce_client()
+    if client is None:
+        raise RuntimeError("Not authenticated with Salesforce")
+
+    roles_clause = ", ".join(f"'{role}'" for role in SALES_REP_ROLES)
+    query = (
+        "SELECT Id, Name, IsActive, UserRole.Name "
+        "FROM User "
+        f"WHERE UserRole.Name IN ({roles_clause}) "
+        "ORDER BY IsActive DESC, Name ASC, Id ASC"
     )
 
+    try:
+        results = client.query_all(query)
+    except SalesforceExpiredSession:
+        clear_salesforce_client()
+        raise
+    except requests.exceptions.RequestException as exc:
+        raise SalesforceConnectionError(f"Unable to reach Salesforce: {exc}") from exc
+    except SalesforceError as exc:
+        raise SalesforceQueryError(
+            f"Failed to retrieve sales reps from Salesforce: {exc}"
+        ) from exc
 
-def retrieve_sales_reps(delay_seconds: float | None = None) -> dict[str, int]:
-    """Retrieve Salesforce sales reps mapped to user IDs (stubbed implementation).
+    sales_reps: dict[str, str] = {}
+    for record in results.get("records", []):
+        user_id = (record.get("Id") or "").strip()
+        name = (record.get("Name") or "").strip()
+        if not user_id or not name:
+            continue
+        key = name if name not in sales_reps else f"{name} ({user_id})"
+        sales_reps[key] = user_id
 
-    Sleeps briefly to simulate backend latency so the frontend loading screen
-    is visible. Resets stubbed lead counts to STUB_DEFAULT_LEADS.
-    Replace with real Salesforce API queries later.
-    """
-    delay = STUB_SALES_REPS_DELAY_SECONDS if delay_seconds is None else delay_seconds
-    if delay > 0:
-        time.sleep(delay)
     STUB_REP_LEADS.clear()
-    STUB_REP_LEADS.update({name: STUB_DEFAULT_LEADS for name in STUB_SALES_REPS})
-    return dict(STUB_SALES_REPS)
+    STUB_REP_LEADS.update({rep_name: STUB_DEFAULT_LEADS for rep_name in sales_reps})
+    return sales_reps
 
 
 def get_downloads_dir() -> Path:
@@ -143,7 +207,7 @@ def _distribute_leads(total_leads: int, weights: list[int]) -> list[int]:
 def submit(
     current_owners: list[dict[str, Any]],
     new_owners: list[dict[str, Any]],
-    sales_reps: dict[str, int],
+    sales_reps: dict[str, str],
     use_custom_weights: bool = False,
 ) -> dict[str, Any]:
     """Compute a stubbed lead reassignment breakdown without mutating rep totals."""

@@ -11,11 +11,32 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from simple_salesforce.exceptions import SalesforceExpiredSession
 
 try:
-    from .salesforce import apply, authenticate, export_as_csv, retrieve_sales_reps, submit
+    from .salesforce import (
+        SalesforceConnectionError,
+        SalesforceQueryError,
+        apply,
+        authenticate,
+        clear_salesforce_client,
+        export_as_csv,
+        get_salesforce_client,
+        retrieve_sales_reps,
+        submit,
+    )
 except ImportError:
-    from salesforce import apply, authenticate, export_as_csv, retrieve_sales_reps, submit
+    from salesforce import (
+        SalesforceConnectionError,
+        SalesforceQueryError,
+        apply,
+        authenticate,
+        clear_salesforce_client,
+        export_as_csv,
+        get_salesforce_client,
+        retrieve_sales_reps,
+        submit,
+    )
 
 CONFIG_FILENAME = ".marbles.conf"
 
@@ -174,6 +195,7 @@ def authenticate_config() -> dict[str, bool]:
     app.state.authenticated = False
     app.state.sales_reps = {}
     app.state.pending_reassignment = None
+    clear_salesforce_client()
 
     try:
         config = load_config()
@@ -192,11 +214,16 @@ def authenticate_config() -> dict[str, bool]:
     password = config.get("SALESFORCE_PASSWORD", "")
     security_token = config.get("SALESFORCE_SECURITY_TOKEN", "")
 
-    if not authenticate(
-        username=username,
-        password=password,
-        security_token=security_token,
-    ):
+    try:
+        authenticated = authenticate(
+            username=username,
+            password=password,
+            security_token=security_token,
+        )
+    except SalesforceConnectionError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    if not authenticated:
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
     app.state.authenticated = True
@@ -206,10 +233,25 @@ def authenticate_config() -> dict[str, bool]:
 @app.get("/sales-reps")
 def get_sales_reps() -> dict[str, list[str]]:
     """Fetch sales reps via retrieve_sales_reps(), store {name: user_id} in app state, and return names."""
-    if not getattr(app.state, "authenticated", False):
+    if not getattr(app.state, "authenticated", False) or get_salesforce_client() is None:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    sales_reps = retrieve_sales_reps()
+    try:
+        sales_reps = retrieve_sales_reps()
+    except SalesforceExpiredSession as exc:
+        app.state.authenticated = False
+        app.state.sales_reps = {}
+        app.state.pending_reassignment = None
+        clear_salesforce_client()
+        raise HTTPException(
+            status_code=401,
+            detail="Salesforce session expired. Please re-authenticate.",
+        ) from exc
+    except SalesforceConnectionError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except SalesforceQueryError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
     app.state.sales_reps = sales_reps
     app.state.pending_reassignment = None
     return {"sales_reps": list(sales_reps.keys())}
@@ -279,7 +321,7 @@ def submit_reassignment(payload: ReassignmentSubmitRequest) -> dict[str, Any]:
     if not getattr(app.state, "authenticated", False):
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    sales_reps: dict[str, int] = getattr(app.state, "sales_reps", {})
+    sales_reps: dict[str, str] = getattr(app.state, "sales_reps", {})
     if not sales_reps:
         raise HTTPException(status_code=400, detail="Sales reps have not been loaded yet")
 

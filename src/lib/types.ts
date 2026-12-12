@@ -12,7 +12,7 @@ export interface RecipientRow {
 
 export interface SourceBreakdown {
   rep: string;
-  user_id: number;
+  user_id: string;
   requested: string;
   available_before: number;
   taken: number;
@@ -21,7 +21,7 @@ export interface SourceBreakdown {
 
 export interface RecipientBreakdown {
   rep: string;
-  user_id: number;
+  user_id: string;
   weight: number;
   available_before: number;
   assigned: number;
