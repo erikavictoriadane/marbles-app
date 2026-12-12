@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <clipPath id="marble-clip">
+      <circle cx="512" cy="512" r="416" />
+    </clipPath>
+
+    <!-- 1. Base teal glass sphere -->
+    <radialGradient id="teal-sphere" cx="38%" cy="32%" r="68%" fx="34%" fy="28%">
+      <stop offset="0%" stop-color="#5EC2B7" />
+      <stop offset="34%" stop-color="#2A8C82" />
+      <stop offset="72%" stop-color="#1A635B" />
+      <stop offset="100%" stop-color="#11403B" />
+    </radialGradient>
+
+    <!-- 2. Subtle internal core glow -->
+    <radialGradient id="core-glow" cx="56%" cy="58%" r="48%">
+      <stop offset="0%" stop-color="#AEE4DD" stop-opacity="0.26" />
+      <stop offset="100%" stop-color="#AEE4DD" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- 4. Terracotta cat's-eye ribbon gradient -->
+    <linearGradient id="terracotta-swirl" x1="220" y1="210" x2="800" y2="810" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFD1C9" />
+      <stop offset="45%" stop-color="#E05A47" />
+      <stop offset="100%" stop-color="#B63B2A" />
+    </linearGradient>
+
+    <!-- 5. Marigold cat's-eye centerpiece gradient -->
+    <linearGradient id="marigold-swirl" x1="200" y1="260" x2="820" y2="760" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF3C4" />
+      <stop offset="48%" stop-color="#F4B942" />
+      <stop offset="100%" stop-color="#D18A15" />
+    </linearGradient>
+
+    <!-- 6. Aqua-teal crossing wisp gradient -->
+    <linearGradient id="aqua-wisp" x1="220" y1="780" x2="800" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5EC2B7" />
+      <stop offset="50%" stop-color="#AEE4DD" />
+      <stop offset="100%" stop-color="#5EC2B7" />
+    </linearGradient>
+
+    <!-- 7. Lower-right caustic rim bounce glow -->
+    <linearGradient id="caustic-rim" x1="560" y1="860" x2="870" y2="560" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF3C4" />
+      <stop offset="55%" stop-color="#AEE4DD" />
+      <stop offset="100%" stop-color="#AEE4DD" stop-opacity="0.2" />
+    </linearGradient>
+
+    <!-- 8. Spherical edge shading vignette -->
+    <radialGradient id="edge-vignette" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#1F1A17" stop-opacity="0" />
+      <stop offset="72%" stop-color="#1F1A17" stop-opacity="0" />
+      <stop offset="100%" stop-color="#1F1A17" stop-opacity="0.36" />
+    </radialGradient>
+  </defs>
+
+  <g clip-path="url(#marble-clip)">
+    <!-- 1. Base teal glass sphere -->
+    <circle cx="512" cy="512" r="420" fill="url(#teal-sphere)" />
+
+    <!-- 2. Subtle internal core glow -->
+    <circle cx="512" cy="512" r="420" fill="url(#core-glow)" />
+
+    <!-- 3. Deep underside swirl shadow -->
+    <path
+      d="M170 330 C320 270, 440 690, 845 640"
+      stroke="#103A36"
+      stroke-width="140"
+      stroke-linecap="round"
+      opacity="0.45"
+    />
+
+    <!-- 4. Terracotta cat's-eye swirl ribbon -->
+    <path
+      d="M190 285
+         C335 215, 445 450, 565 555
+         C665 642, 760 660, 860 605
+         C785 730, 625 760, 485 635
+         C360 524, 285 370, 190 285 Z"
+      fill="url(#terracotta-swirl)"
+      opacity="0.92"
+    />
+
+    <!-- 5. Marigold cat's-eye centerpiece vane -->
+    <path
+      d="M165 365
+         C310 345, 420 455, 535 510
+         C660 570, 770 535, 865 445
+         C800 595, 650 675, 485 595
+         C345 526, 255 445, 165 365 Z"
+      fill="url(#marigold-swirl)"
+    />
+    <path
+      d="M210 385 C340 390, 445 495, 555 540 C665 585, 760 550, 835 480"
+      stroke="#FFF8DE"
+      stroke-width="28"
+      stroke-linecap="round"
+      opacity="0.88"
+    />
+
+    <!-- 6. Translucent aqua-teal crossing wisp + thin dark teal accent thread -->
+    <path
+      d="M225 785 C395 665, 470 435, 790 250"
+      stroke="url(#aqua-wisp)"
+      stroke-width="54"
+      stroke-linecap="round"
+      opacity="0.58"
+    />
+    <path
+      d="M265 815 C430 685, 515 470, 815 300"
+      stroke="#164F49"
+      stroke-width="18"
+      stroke-linecap="round"
+      opacity="0.42"
+    />
+
+    <!-- 7. Lower-right caustic rim bounce glow -->
+    <path
+      d="M540 865 C685 855, 825 740, 865 585"
+      stroke="url(#caustic-rim)"
+      stroke-width="32"
+      stroke-linecap="round"
+      opacity="0.42"
+    />
+
+    <!-- 8. Spherical edge shading vignette -->
+    <circle cx="512" cy="512" r="420" fill="url(#edge-vignette)" />
+
+    <!-- 9. Glossy glass specular highlights -->
+    <ellipse
+      cx="342"
+      cy="318"
+      rx="92"
+      ry="52"
+      transform="rotate(-36 342 318)"
+      fill="#FFFDF8"
+      opacity="0.88"
+    />
+    <circle cx="315" cy="296" r="24" fill="#FFFFFF" opacity="0.95" />
+    <circle cx="264" cy="408" r="22" fill="#FFFDF8" opacity="0.72" />
+  </g>
+
+  <!-- Crisp dark ink border -->
+  <circle cx="512" cy="512" r="420" fill="none" stroke="#1F1A17" stroke-width="28" />
+</svg>
