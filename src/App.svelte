@@ -32,7 +32,6 @@
   let screen = $state<Screen>("start");
   let isExiting = $state(false);
   let isCheckingConfig = $state(false);
-  let beginStatus = $state<"Checking..." | "Authenticating...">("Checking...");
   let port: number | null = null;
   let backendError = $state<string | null>(null);
   let actionError = $state<string | null>(null);
@@ -129,7 +128,6 @@
 
   async function handleBegin() {
     isCheckingConfig = true;
-    beginStatus = "Checking...";
     actionError = null;
 
     try {
@@ -159,7 +157,6 @@
         return;
       }
 
-      beginStatus = "Authenticating...";
       const auth = await runAuthenticate(backendPort);
       if (auth.ok) {
         void loadSalesReps(backendPort);
@@ -187,7 +184,6 @@
       actionError = extractErrorMessage(err, "Failed to check configuration");
     } finally {
       isCheckingConfig = false;
-      beginStatus = "Checking...";
     }
   }
 
@@ -507,7 +503,7 @@
             disabled={isCheckingConfig || isExiting}
             class="ink-btn font-typewriter cursor-pointer bg-[#F4B942] px-5 py-3 text-sm font-bold tracking-wider text-[#1F1A17] uppercase hover:bg-[#F7C762] disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {isCheckingConfig ? beginStatus : "Begin"}
+            {isCheckingConfig ? "Authenticating..." : "Begin"}
           </button>
 
           <button

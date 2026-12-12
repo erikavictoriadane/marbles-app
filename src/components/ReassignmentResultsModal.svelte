@@ -97,7 +97,8 @@
                 {#if plan.use_custom_weights}
                   <th class="px-3 py-2 text-right font-bold text-[#5C5044]">Weight</th>
                 {/if}
-                <th class="px-3 py-2 text-right font-bold text-[#5C5044]">Leads Received</th>
+                <th class="px-3 py-2 text-right font-bold text-[#5C5044]">Accounts</th>
+                <th class="px-3 py-2 text-right font-bold text-[#5C5044]">Contacts</th>
               </tr>
             </thead>
             <tbody>
@@ -107,14 +108,35 @@
                   {#if plan.use_custom_weights}
                     <td class="px-3 py-2.5 text-right text-[#5C5044]">×{recipient.weight}</td>
                   {/if}
+                  <td class="px-3 py-2.5 text-right font-bold text-[#1F1A17]">
+                    +{recipient.accounts_assigned.toLocaleString()}
+                  </td>
                   <td class="px-3 py-2.5 text-right font-bold text-[#2A8C82]">
-                    +{recipient.assigned.toLocaleString()}
+                    +{recipient.contacts_assigned.toLocaleString()}
                   </td>
                 </tr>
               {/each}
             </tbody>
+            <tfoot>
+              <tr class="border-t-2 border-[#1F1A17] bg-[#FAF4E8] text-xs font-bold uppercase">
+                <td class="px-3 py-2 text-[#5C5044]">Total</td>
+                {#if plan.use_custom_weights}
+                  <td class="px-3 py-2"></td>
+                {/if}
+                <td class="px-3 py-2 text-right text-[#1F1A17]">
+                  {plan.total_accounts_distributed.toLocaleString()}
+                </td>
+                <td class="px-3 py-2 text-right text-[#2A8C82]">
+                  {plan.total_contacts_distributed.toLocaleString()}
+                </td>
+              </tr>
+            </tfoot>
           </table>
         </div>
+
+        <p class="font-display mt-3 border-2 border-dashed border-[#CBBBA0] bg-[#FAF4E8] px-3.5 py-2.5 text-xs italic text-[#5C5044]">
+          Note: Exact counts and distribution may vary slightly from requested targets so that all Contacts under the same Account remain assigned to the same rep.
+        </p>
       </div>
 
       <!-- Export / Apply Feedback Banners -->

@@ -15,35 +15,56 @@ from simple_salesforce.exceptions import SalesforceExpiredSession
 
 try:
     from .salesforce import (
+        InsufficientEligibleContactsError,
         SalesforceConnectionError,
         SalesforceQueryError,
         apply,
         authenticate,
         clear_salesforce_client,
         export_as_csv,
+        get_pending_reassignment_data,
         get_salesforce_client,
         retrieve_sales_reps,
         submit,
     )
 except ImportError:
     from salesforce import (
+        InsufficientEligibleContactsError,
         SalesforceConnectionError,
         SalesforceQueryError,
         apply,
         authenticate,
         clear_salesforce_client,
         export_as_csv,
+        get_pending_reassignment_data,
         get_salesforce_client,
         retrieve_sales_reps,
         submit,
     )
 
 CONFIG_FILENAME = ".marbles.conf"
+_submit_progress_lock = threading.Lock()
+
+
+def _idle_submit_progress() -> dict[str, Any]:
+    """Return the default idle progress payload for /reassignment/submit/progress."""
+    return {
+        "active": False,
+        "stage": "idle",
+        "percent": 0,
+        "message": "",
+        "completed_queries": 0,
+        "total_queries": 0,
+        "contacts_fetched": 0,
+        "contacts_total": 0,
+    }
+
 
 app = FastAPI(title="MARBLES Sidecar")
 app.state.authenticated = False
 app.state.sales_reps = {}
 app.state.pending_reassignment = None
+app.state.submit_progress = _idle_submit_progress()
 
 app.add_middleware(
     CORSMiddleware,
@@ -315,10 +336,21 @@ class ReassignmentSubmitRequest(BaseModel):
     use_custom_weights: bool = False
 
 
+@app.get("/reassignment/submit/progress")
+async def get_submit_progress() -> dict[str, Any]:
+    """Return the latest live progress snapshot for an in-flight /reassignment/submit request."""
+    if not getattr(app.state, "authenticated", False):
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    with _submit_progress_lock:
+        progress = getattr(app.state, "submit_progress", None)
+        return dict(progress) if progress else _idle_submit_progress()
+
+
 @app.post("/reassignment/submit")
 def submit_reassignment(payload: ReassignmentSubmitRequest) -> dict[str, Any]:
     """Validate groups, compute lead distribution via submit(), and store pending plan."""
-    if not getattr(app.state, "authenticated", False):
+    if not getattr(app.state, "authenticated", False) or get_salesforce_client() is None:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
     sales_reps: dict[str, str] = getattr(app.state, "sales_reps", {})
@@ -359,18 +391,84 @@ def submit_reassignment(payload: ReassignmentSubmitRequest) -> dict[str, Any]:
             ),
         )
 
-    plan = submit(
-        current_owners=[entry.model_dump() for entry in payload.current_owners],
-        new_owners=[entry.model_dump() for entry in payload.new_owners],
-        sales_reps=sales_reps,
-        use_custom_weights=payload.use_custom_weights,
-    )
+    def _update_progress(update: dict[str, Any]) -> None:
+        with _submit_progress_lock:
+            app.state.submit_progress = dict(update)
+
+    with _submit_progress_lock:
+        app.state.submit_progress = {
+            "active": True,
+            "stage": "querying",
+            "percent": 2,
+            "message": f"Starting Salesforce queries for {len(payload.current_owners)} rep(s)...",
+            "completed_queries": 0,
+            "total_queries": len(payload.current_owners) * 4,
+            "contacts_fetched": 0,
+            "contacts_total": 0,
+        }
+
+    try:
+        plan = submit(
+            current_owners=[entry.model_dump() for entry in payload.current_owners],
+            new_owners=[entry.model_dump() for entry in payload.new_owners],
+            sales_reps=sales_reps,
+            use_custom_weights=payload.use_custom_weights,
+            progress_cb=_update_progress,
+        )
+    except SalesforceExpiredSession as exc:
+        with _submit_progress_lock:
+            app.state.submit_progress = {
+                **_idle_submit_progress(),
+                "stage": "error",
+                "message": "Salesforce session expired.",
+            }
+        app.state.authenticated = False
+        app.state.sales_reps = {}
+        app.state.pending_reassignment = None
+        clear_salesforce_client()
+        raise HTTPException(
+            status_code=401,
+            detail="Salesforce session expired. Please re-authenticate.",
+        ) from exc
+    except InsufficientEligibleContactsError as exc:
+        with _submit_progress_lock:
+            app.state.submit_progress = {
+                **_idle_submit_progress(),
+                "stage": "error",
+                "message": str(exc),
+            }
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except SalesforceConnectionError as exc:
+        with _submit_progress_lock:
+            app.state.submit_progress = {
+                **_idle_submit_progress(),
+                "stage": "error",
+                "message": str(exc),
+            }
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except SalesforceQueryError as exc:
+        with _submit_progress_lock:
+            app.state.submit_progress = {
+                **_idle_submit_progress(),
+                "stage": "error",
+                "message": str(exc),
+            }
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        with _submit_progress_lock:
+            app.state.submit_progress = {
+                **_idle_submit_progress(),
+                "stage": "error",
+                "message": str(exc),
+            }
+        raise
+
     app.state.pending_reassignment = plan
     return plan
 
 
 @app.post("/reassignment/export-csv")
-def export_reassignment_csv() -> dict[str, bool | str]:
+def export_reassignment_csv() -> dict[str, bool | int | str]:
     """Export the reassignment plan to Downloads as reassigned_leads_ddmmyyyy.csv."""
     if not getattr(app.state, "authenticated", False):
         raise HTTPException(status_code=401, detail="Not authenticated")
@@ -378,16 +476,22 @@ def export_reassignment_csv() -> dict[str, bool | str]:
     plan = getattr(app.state, "pending_reassignment", None)
     try:
         output_path = export_as_csv(plan)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except OSError as exc:
         raise HTTPException(
             status_code=500,
             detail=f"Failed to write CSV to Downloads folder: {exc}",
         ) from exc
 
+    pending = get_pending_reassignment_data()
+    row_count = len(pending.get("contacts", [])) if pending else 0
+
     return {
         "exported": True,
         "filename": output_path.name,
         "path": str(output_path),
+        "rows": row_count,
     }
 
 

@@ -1,14 +1,21 @@
 """Salesforce/MARBLES backend operations.
 
-`authenticate()` and `retrieve_sales_reps()` connect to Salesforce via
-`simple_salesforce`; remaining operations are stubbed and will be replaced
-with real Salesforce integrations.
+`authenticate()`, `retrieve_sales_reps()`, `submit()`, and `export_as_csv()`
+connect to Salesforce via `simple_salesforce` and export Master Audit CSVs;
+bulk API apply remains stubbed until the next step.
 """
 
+from collections import defaultdict
+from collections.abc import Callable
+import concurrent.futures
+import csv
 from datetime import datetime
 import os
 from pathlib import Path
+import random
+import re
 import sys
+import threading
 from typing import Any
 
 import requests
@@ -21,6 +28,56 @@ SALES_REP_ROLES: tuple[str, ...] = (
     "Manager - Sales",
 )
 
+# Cap contacts per account so a single large account doesn't dominate a rep's batch
+MAX_CONTACTS_PER_ACCOUNT = 25
+
+# Name and email text exclusions (matching ReassignConversicaAccounts.py)
+NAME_EXCLUSIONS: tuple[str, ...] = (
+    "IBQATEST", "Dental", "Dentist", "DDS", "Dentistry", "Smiles", "Tooth",
+    "Orthodontics", "Bad Lead", "Bad", "dead", "duplicate", "dupe", "patient",
+    "billing", "Mind", "Mental", "Counseling", "psychology", "therapist",
+    "Family Medical Clinic", "Pierre Physician Group",
+)
+
+EMAIL_EXCLUSIONS: tuple[str, ...] = (
+    "dentist", "dds", "dentistry", "smiles", "tooth", "orthodontics",
+    "jourrapide.com", "teleworm.us", "rhyta.com", "yandex.com", "dayrep.com",
+    "armyspy.com", "eth_creator", "ibpxl.com", "internetbrands.com",
+)
+
+# Known validation-failing IDs in Salesforce org
+FAILING_CONTACT_IDS: frozenset[str] = frozenset({"0035d00006rb8VG", "0035d00006rb6Df"})
+FAILING_ACCOUNT_IDS: frozenset[str] = frozenset({
+    "0015d00004MIlpSAAT",
+    "0015d00004MIlpS",
+    "0015d00003f8ePmAAI",
+    "0015d00003f8ePm",
+})
+
+CSV_AUDIT_COLUMNS: tuple[str, ...] = (
+    "AccountId",
+    "AccountName",
+    "AccountLastActivityDate",
+    "ContactId",
+    "FirstName",
+    "LastName",
+    "Email",
+    "Phone",
+    "Original_Owner_Name",
+    "Original_Owner_Id",
+    "New_Owner_Name",
+    "New_Owner_Id",
+)
+
+_NAME_EXCLUSION_RE = re.compile(
+    "|".join(re.escape(term) for term in NAME_EXCLUSIONS),
+    re.IGNORECASE,
+)
+_EMAIL_EXCLUSION_RE = re.compile(
+    "|".join(re.escape(term) for term in EMAIL_EXCLUSIONS),
+    re.IGNORECASE,
+)
+
 
 class SalesforceConnectionError(RuntimeError):
     """Raised when the Salesforce login endpoint cannot be reached."""
@@ -30,10 +87,12 @@ class SalesforceQueryError(RuntimeError):
     """Raised when a Salesforce SOQL query fails."""
 
 
-_sf_client: Salesforce | None = None
+class InsufficientEligibleContactsError(ValueError):
+    """Raised when a source rep has fewer eligible contacts than requested."""
 
-STUB_DEFAULT_LEADS = 1024
-STUB_REP_LEADS: dict[str, int] = {}
+
+_sf_client: Salesforce | None = None
+_pending_reassignment_data: dict[str, Any] | None = None
 
 
 def get_salesforce_client() -> Salesforce | None:
@@ -41,10 +100,22 @@ def get_salesforce_client() -> Salesforce | None:
     return _sf_client
 
 
+def get_pending_reassignment_data() -> dict[str, Any] | None:
+    """Return the latest calculated account/contact reassignment records, if any."""
+    return _pending_reassignment_data
+
+
+def clear_pending_reassignment_data() -> None:
+    """Clear any cached pending account/contact reassignment records."""
+    global _pending_reassignment_data
+    _pending_reassignment_data = None
+
+
 def clear_salesforce_client() -> None:
-    """Clear any cached Salesforce client."""
+    """Clear any cached Salesforce client and pending reassignment records."""
     global _sf_client
     _sf_client = None
+    clear_pending_reassignment_data()
 
 
 def authenticate(username: str, password: str, security_token: str) -> bool:
@@ -72,18 +143,49 @@ def authenticate(username: str, password: str, security_token: str) -> bool:
     return True
 
 
+def _run_soql_query(
+    client: Salesforce,
+    query: str,
+    page_cb: Callable[[int, int, bool], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Execute a SOQL query and optionally emit per-page progress updates."""
+    try:
+        if page_cb is None:
+            results = client.query_all(query)
+            return list(results.get("records", []))
+
+        all_records: list[dict[str, Any]] = []
+        result = client.query(query)
+        while True:
+            batch = result.get("records", [])
+            all_records.extend(batch)
+            done = bool(result.get("done", True))
+            total_size = int(result.get("totalSize", len(all_records)) or len(all_records))
+            page_cb(len(all_records), total_size, done)
+            if done:
+                return all_records
+            result = client.query_more(result["nextRecordsUrl"], identifier_is_url=True)
+    except SalesforceExpiredSession:
+        clear_salesforce_client()
+        raise
+    except requests.exceptions.RequestException as exc:
+        raise SalesforceConnectionError(f"Unable to reach Salesforce: {exc}") from exc
+    except SalesforceError as exc:
+        raise SalesforceQueryError(f"Salesforce SOQL query failed: {exc}") from exc
+
+
 def retrieve_sales_reps(sf_client: Salesforce | None = None) -> dict[str, str]:
     """Retrieve Salesforce sales reps mapped to user IDs via SOQL.
 
     Queries both active and inactive users whose UserRole.Name is in
     SALES_REP_ROLES, ordering active users first so active reps retain their
     plain display name and any duplicate names are disambiguated with their ID.
-    Also resets stubbed lead counts to STUB_DEFAULT_LEADS for pending stubbed
-    reassignment calculations.
     """
     client = sf_client or get_salesforce_client()
     if client is None:
         raise RuntimeError("Not authenticated with Salesforce")
+
+    clear_pending_reassignment_data()
 
     roles_clause = ", ".join(f"'{role}'" for role in SALES_REP_ROLES)
     query = (
@@ -93,20 +195,10 @@ def retrieve_sales_reps(sf_client: Salesforce | None = None) -> dict[str, str]:
         "ORDER BY IsActive DESC, Name ASC, Id ASC"
     )
 
-    try:
-        results = client.query_all(query)
-    except SalesforceExpiredSession:
-        clear_salesforce_client()
-        raise
-    except requests.exceptions.RequestException as exc:
-        raise SalesforceConnectionError(f"Unable to reach Salesforce: {exc}") from exc
-    except SalesforceError as exc:
-        raise SalesforceQueryError(
-            f"Failed to retrieve sales reps from Salesforce: {exc}"
-        ) from exc
+    records = _run_soql_query(client, query)
 
     sales_reps: dict[str, str] = {}
-    for record in results.get("records", []):
+    for record in records:
         user_id = (record.get("Id") or "").strip()
         name = (record.get("Name") or "").strip()
         if not user_id or not name:
@@ -114,8 +206,6 @@ def retrieve_sales_reps(sf_client: Salesforce | None = None) -> dict[str, str]:
         key = name if name not in sales_reps else f"{name} ({user_id})"
         sales_reps[key] = user_id
 
-    STUB_REP_LEADS.clear()
-    STUB_REP_LEADS.update({rep_name: STUB_DEFAULT_LEADS for rep_name in sales_reps})
     return sales_reps
 
 
@@ -180,28 +270,140 @@ def get_downloads_dir() -> Path:
     return downloads_dir
 
 
-def _distribute_leads(total_leads: int, weights: list[int]) -> list[int]:
-    """Distribute total_leads across weights using the Largest Remainder Method."""
-    if not weights or total_leads <= 0:
-        return [0] * len(weights)
+def _build_source_rep_queries(rep_id: str) -> dict[str, str]:
+    """Build the four read-only SOQL queries for a source sales rep."""
+    return {
+        "tasks": f"""
+            SELECT AccountId
+            FROM Task
+            WHERE Account.OwnerId = '{rep_id}'
+              AND AccountId != null
+              AND (IsClosed = false OR ActivityDate >= TODAY)
+        """,
+        "events": f"""
+            SELECT AccountId
+            FROM Event
+            WHERE Account.OwnerId = '{rep_id}'
+              AND AccountId != null
+              AND (StartDateTime >= TODAY OR ActivityDate >= TODAY)
+        """,
+        "opportunities": f"""
+            SELECT AccountId
+            FROM Opportunity
+            WHERE Account.OwnerId = '{rep_id}'
+              AND AccountId != null
+              AND IsClosed = false
+              AND StageName IN ('Demo Scheduled', 'Demo Rescheduled')
+        """,
+        "contacts": f"""
+            SELECT Id, FirstName, LastName, Email, Phone,
+                   AccountId, Account.Name, Account.OwnerId, Account.Owner.Name,
+                   Account.LastActivityDate, Account.Market__c, Account.Brand__c,
+                   Contact.Most_Recent_Campaign_Name__c
+            FROM Contact
+            WHERE Account.OwnerId = '{rep_id}'
+              AND Account.RecordType.Name = 'WebMD'
+              AND (Account.LastActivityDate < LAST_N_DAYS:7 OR Account.LastActivityDate = null)
+              AND (Account.No_of_active_orders__c = 0 OR Account.No_of_active_orders__c = null)
+              AND (Account.Account_Hierarchy_Type__c NOT IN ('Child', 'WebMD Billing', 'WebMD Doctor') OR Account.Account_Hierarchy_Type__c = null)
+              AND Account.Do_Not_Email__c = false
+              AND (Account.Market__c != 'Dental' OR Account.Market__c = null)
+              AND (Account.Brand__c != 'DentalFind' OR Account.Brand__c = null)
+              AND HasOptedOutOfEmail = false
+              AND Email != null
+              AND (Account_Status__c NOT IN ('Active', 'Cancelled', 'Dupe', 'Duplicate') OR Account_Status__c = null)
+              AND Id IN (
+                  SELECT ContactId
+                  FROM CampaignMember
+                  WHERE Campaign.Name LIKE '%ConversicaOpeners%'
+                    AND Campaign.Name LIKE '%SENT%'
+                    AND Campaign.IsActive = true
+              )
+        """,
+    }
 
-    total_weight = sum(weights)
-    if total_weight <= 0:
-        return [0] * len(weights)
 
-    base = [(total_leads * w) // total_weight for w in weights]
-    remainders = [(total_leads * w) % total_weight for w in weights]
-    leftover = total_leads - sum(base)
+def _filter_eligible_contacts_by_account(
+    raw_by_kind: dict[str, list[dict[str, Any]]],
+    max_contacts_per_account: int | None = MAX_CONTACTS_PER_ACCOUNT,
+) -> dict[str, list[dict[str, Any]]]:
+    """Apply busy-account, text, failing-ID, and account-size filters."""
+    busy_account_ids: set[str] = set()
+    for kind in ("tasks", "events", "opportunities"):
+        for record in raw_by_kind.get(kind, []):
+            acc_id = record.get("AccountId")
+            if acc_id:
+                busy_account_ids.add(acc_id)
 
-    if leftover > 0:
-        ranked_indices = sorted(
-            range(len(weights)),
-            key=lambda i: (-remainders[i], -weights[i], i),
-        )
-        for idx in ranked_indices[:leftover]:
-            base[idx] += 1
+    seen_contact_ids: set[str] = set()
+    by_account: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
-    return base
+    for record in raw_by_kind.get("contacts", []):
+        contact_id = (record.get("Id") or "").strip()
+        account_id = (record.get("AccountId") or "").strip()
+        if not contact_id or not account_id:
+            continue
+        if contact_id in seen_contact_ids:
+            continue
+        seen_contact_ids.add(contact_id)
+
+        if account_id in busy_account_ids:
+            continue
+
+        account_info = record.get("Account") or {}
+        account_name = (account_info.get("Name") or "").strip()
+        email = (record.get("Email") or "").strip()
+
+        if _NAME_EXCLUSION_RE.search(account_name):
+            continue
+        if _EMAIL_EXCLUSION_RE.search(email):
+            continue
+        if contact_id in FAILING_CONTACT_IDS or contact_id[:15] in FAILING_CONTACT_IDS:
+            continue
+        if account_id in FAILING_ACCOUNT_IDS or account_id[:15] in FAILING_ACCOUNT_IDS:
+            continue
+
+        by_account[account_id].append(record)
+
+    return {
+        acc_id: contacts
+        for acc_id, contacts in by_account.items()
+        if max_contacts_per_account is None or len(contacts) <= max_contacts_per_account
+    }
+
+
+def _sample_accounts_for_contact_target(
+    acc_counts: dict[str, int],
+    target_contacts: int,
+    seed: int = 42,
+) -> tuple[list[str], int]:
+    """Deterministically sample whole accounts until cumulative contacts approach target_contacts."""
+    account_ids = sorted(acc_counts.keys())
+    rng = random.Random(seed)
+    rng.shuffle(account_ids)
+
+    selected: list[str] = []
+    running_contacts = 0
+    for acc_id in account_ids:
+        c_cnt = acc_counts[acc_id]
+        if running_contacts >= target_contacts:
+            break
+        if running_contacts > 0 and abs((running_contacts + c_cnt) - target_contacts) > abs(
+            running_contacts - target_contacts
+        ):
+            continue
+        selected.append(acc_id)
+        running_contacts += c_cnt
+
+    return selected, running_contacts
+
+
+_QUERY_PROGRESS_WEIGHTS: dict[str, float] = {
+    "tasks": 1.5,
+    "events": 0.5,
+    "opportunities": 0.5,
+    "contacts": 5.5,
+}
 
 
 def submit(
@@ -209,82 +411,381 @@ def submit(
     new_owners: list[dict[str, Any]],
     sales_reps: dict[str, str],
     use_custom_weights: bool = False,
+    sf_client: Salesforce | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Compute a stubbed lead reassignment breakdown without mutating rep totals."""
-    sources: list[dict[str, Any]] = []
-    for entry in current_owners:
-        rep = entry["rep"]
+    """Query eligible Salesforce accounts/contacts and compute an account-preserving reassignment plan."""
+    global _pending_reassignment_data
+
+    client = sf_client or get_salesforce_client()
+    if client is None:
+        raise RuntimeError("Not authenticated with Salesforce")
+
+    clear_pending_reassignment_data()
+
+    total_queries = 4 * len(current_owners)
+    total_weight = sum(_QUERY_PROGRESS_WEIGHTS.values()) * len(current_owners)
+    progress_lock = threading.Lock()
+    query_fractions: dict[tuple[str, str], float] = {}
+    completed_query_keys: set[tuple[str, str]] = set()
+    rep_contacts_fetched: dict[str, int] = {entry["rep"]: 0 for entry in current_owners}
+    rep_contacts_total: dict[str, int] = {entry["rep"]: 0 for entry in current_owners}
+    last_percent = 0
+
+    def emit_progress(stage: str, percent: float, message: str) -> None:
+        nonlocal last_percent
+        if progress_cb is None:
+            return
+        clamped = max(last_percent, max(0, min(100, int(round(percent)))))
+        last_percent = clamped
+        progress_cb(
+            {
+                "active": stage not in ("idle", "complete", "error"),
+                "stage": stage,
+                "percent": clamped,
+                "message": message,
+                "completed_queries": len(completed_query_keys),
+                "total_queries": total_queries,
+                "contacts_fetched": sum(rep_contacts_fetched.values()),
+                "contacts_total": sum(rep_contacts_total.values()),
+            }
+        )
+
+    def make_page_cb(rep_name: str, kind: str) -> Callable[[int, int, bool], None] | None:
+        if progress_cb is None:
+            return None
+
+        def _on_page(fetched: int, total_size: int, done: bool) -> None:
+            with progress_lock:
+                if done:
+                    fraction = 1.0
+                    completed_query_keys.add((rep_name, kind))
+                elif total_size > 0:
+                    fraction = min(0.98, fetched / total_size)
+                else:
+                    fraction = 0.5
+                key = (rep_name, kind)
+                if fraction > query_fractions.get(key, 0.0):
+                    query_fractions[key] = fraction
+
+                if kind == "contacts":
+                    rep_contacts_fetched[rep_name] = fetched
+                    rep_contacts_total[rep_name] = max(rep_contacts_total[rep_name], total_size, fetched)
+
+                weighted_done = sum(
+                    _QUERY_PROGRESS_WEIGHTS[q_kind] * frac
+                    for (_, q_kind), frac in query_fractions.items()
+                )
+                ratio = weighted_done / total_weight if total_weight > 0 else 1.0
+                pct = 2.0 + ratio * 86.0
+
+                c_fetched = sum(rep_contacts_fetched.values())
+                c_total = sum(rep_contacts_total.values())
+                done_q = len(completed_query_keys)
+                if c_total > 0:
+                    msg = (
+                        f"Querying Salesforce ({c_fetched:,} / {c_total:,} contacts"
+                        f" • {done_q}/{total_queries} queries done)"
+                    )
+                else:
+                    msg = f"Querying Salesforce ({done_q}/{total_queries} queries done)"
+                emit_progress("querying", pct, msg)
+
+        return _on_page
+
+    with progress_lock:
+        emit_progress(
+            "querying",
+            2,
+            f"Starting Salesforce queries for {len(current_owners)} rep(s)...",
+        )
+
+    # Phase 1: Query all source reps' Tasks, Events, Opportunities, and Contacts concurrently
+    raw_by_rep: dict[str, dict[str, list[dict[str, Any]]]] = {
+        entry["rep"]: {} for entry in current_owners
+    }
+    max_workers = max(1, min(8, 4 * len(current_owners)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_map: dict[concurrent.futures.Future[list[dict[str, Any]]], tuple[str, str]] = {}
+        for entry in current_owners:
+            rep_name = entry["rep"]
+            rep_id = sales_reps[rep_name]
+            for kind, query in _build_source_rep_queries(rep_id).items():
+                future = executor.submit(
+                    _run_soql_query,
+                    client,
+                    query,
+                    make_page_cb(rep_name, kind),
+                )
+                future_map[future] = (rep_name, kind)
+
+        for future in concurrent.futures.as_completed(future_map):
+            rep_name, kind = future_map[future]
+            raw_by_rep[rep_name][kind] = future.result()
+
+    with progress_lock:
+        emit_progress(
+            "filtering",
+            90,
+            "Filtering exclusions and sampling whole accounts...",
+        )
+
+    # Filter and sample whole accounts for each source rep
+    sources_summary: list[dict[str, Any]] = []
+    sampled_by_source: list[dict[str, Any]] = []
+
+    for rep_idx, entry in enumerate(current_owners):
+        rep_name = entry["rep"]
+        rep_id = sales_reps[rep_name]
         requested = str(entry["num_leads"])
-        available = STUB_REP_LEADS.get(rep, STUB_DEFAULT_LEADS)
+
+        eligible_by_account = _filter_eligible_contacts_by_account(
+            raw_by_rep[rep_name],
+            max_contacts_per_account=None if requested == "*" else MAX_CONTACTS_PER_ACCOUNT,
+        )
+        available_accounts = len(eligible_by_account)
+        acc_counts = {acc_id: len(contacts) for acc_id, contacts in eligible_by_account.items()}
+        available_contacts = sum(acc_counts.values())
+
         if requested == "*":
-            taken = available
+            sampled_acc_ids = sorted(eligible_by_account.keys())
+            sampled_contact_count = available_contacts
         else:
-            taken = min(int(requested), available)
-        sources.append(
+            target_contacts = int(requested)
+            if available_contacts < target_contacts:
+                raise InsufficientEligibleContactsError(
+                    f"Insufficient eligible contacts for {rep_name}: requested ~{target_contacts}, "
+                    f"but only found {available_contacts} across {available_accounts} eligible accounts. "
+                    "Enter a lower number or '*' to pull all available."
+                )
+            sampled_acc_ids, sampled_contact_count = _sample_accounts_for_contact_target(
+                acc_counts,
+                target_contacts,
+                seed=42 + rep_idx,
+            )
+
+        sampled_accounts_map = {
+            acc_id: eligible_by_account[acc_id] for acc_id in sampled_acc_ids
+        }
+        sampled_by_source.append(
             {
-                "rep": rep,
-                "user_id": sales_reps[rep],
+                "rep": rep_name,
+                "user_id": rep_id,
+                "accounts": sampled_accounts_map,
+            }
+        )
+        sources_summary.append(
+            {
+                "rep": rep_name,
+                "user_id": rep_id,
                 "requested": requested,
-                "available_before": available,
-                "taken": taken,
-                "remaining_after": available - taken,
+                "available_accounts": available_accounts,
+                "available_contacts": available_contacts,
+                "accounts_taken": len(sampled_acc_ids),
+                "contacts_taken": sampled_contact_count,
+                "available_before": available_contacts,
+                "taken": sampled_contact_count,
+                "remaining_after": available_contacts - sampled_contact_count,
             }
         )
 
-    total_leads = sum(source["taken"] for source in sources)
-    effective_weights = [
-        int(entry.get("weight", 1)) if use_custom_weights else 1 for entry in new_owners
+    total_contacts = sum(item["contacts_taken"] for item in sources_summary)
+    total_accounts = sum(item["accounts_taken"] for item in sources_summary)
+    if total_contacts == 0:
+        raise InsufficientEligibleContactsError(
+            "No eligible contacts were found across the selected source reps."
+        )
+
+    with progress_lock:
+        emit_progress(
+            "distributing",
+            96,
+            "Balancing whole accounts across receiving reps...",
+        )
+
+    # Phase 2: Balanced whole-account assignment to receiving reps (LPT greedy load balancing)
+    dest_reps = [
+        {
+            "rep": entry["rep"],
+            "id": sales_reps[entry["rep"]],
+            "weight": int(entry.get("weight", 1)) if use_custom_weights else 1,
+        }
+        for entry in new_owners
     ]
-    assigned_counts = _distribute_leads(total_leads, effective_weights)
+    dest_contact_totals: dict[str, int] = {r["id"]: 0 for r in dest_reps}
+    dest_account_totals: dict[str, int] = {r["id"]: 0 for r in dest_reps}
+    account_to_new_rep: dict[str, dict[str, str]] = {}
 
-    recipients: list[dict[str, Any]] = []
-    for entry, weight, assigned in zip(new_owners, effective_weights, assigned_counts):
-        rep = entry["rep"]
-        available = STUB_REP_LEADS.get(rep, STUB_DEFAULT_LEADS)
-        recipients.append(
-            {
-                "rep": rep,
-                "user_id": sales_reps[rep],
-                "weight": weight,
-                "available_before": available,
-                "assigned": assigned,
-                "total_after": available + assigned,
-            }
+    for source_data in sampled_by_source:
+        accounts_map: dict[str, list[dict[str, Any]]] = source_data["accounts"]
+        sorted_accs = sorted(
+            ((acc_id, len(contacts)) for acc_id, contacts in accounts_map.items()),
+            key=lambda item: (-item[1], item[0]),
         )
+        source_dest_counts: dict[str, int] = {r["id"]: 0 for r in dest_reps}
+
+        for acc_id, c_cnt in sorted_accs:
+            chosen_rep = min(
+                dest_reps,
+                key=lambda r: (
+                    (source_dest_counts[r["id"]] + c_cnt) / r["weight"],
+                    (dest_contact_totals[r["id"]] + c_cnt) / r["weight"],
+                    -r["weight"],
+                    r["rep"],
+                ),
+            )
+            account_to_new_rep[acc_id] = {
+                "user_id": chosen_rep["id"],
+                "rep": chosen_rep["rep"],
+            }
+            source_dest_counts[chosen_rep["id"]] += c_cnt
+            dest_contact_totals[chosen_rep["id"]] += c_cnt
+            dest_account_totals[chosen_rep["id"]] += 1
+
+    # Cache concrete account and contact assignment rows for future CSV export / bulk API apply
+    assigned_accounts: list[dict[str, Any]] = []
+    assigned_contacts: list[dict[str, Any]] = []
+    for source_data in sampled_by_source:
+        orig_rep_name = source_data["rep"]
+        orig_rep_id = source_data["user_id"]
+        for acc_id, contacts in source_data["accounts"].items():
+            new_owner = account_to_new_rep[acc_id]
+            first_contact = contacts[0]
+            account_info = first_contact.get("Account") or {}
+            account_name = account_info.get("Name") or ""
+            last_activity_date = account_info.get("LastActivityDate")
+
+            assigned_accounts.append(
+                {
+                    "Id": acc_id,
+                    "OwnerId": new_owner["user_id"],
+                    "New Owner Name": new_owner["rep"],
+                    "Account Name": account_name,
+                    "Original Owner Name": orig_rep_name,
+                    "Original Owner Id": orig_rep_id,
+                    "Account LastActivityDate": last_activity_date,
+                }
+            )
+
+            for contact in contacts:
+                first_name = contact.get("FirstName") or ""
+                last_name = contact.get("LastName") or ""
+                contact_name = f"{first_name} {last_name}".strip()
+                assigned_contacts.append(
+                    {
+                        "Id": contact["Id"],
+                        "OwnerId": new_owner["user_id"],
+                        "AccountId": acc_id,
+                        "Account Name": account_name,
+                        "First Name": contact.get("FirstName"),
+                        "Last Name": contact.get("LastName"),
+                        "Contact Name": contact_name,
+                        "Email": contact.get("Email"),
+                        "Phone": contact.get("Phone"),
+                        "New Owner Name": new_owner["rep"],
+                        "Original Owner Name": orig_rep_name,
+                        "Original Owner Id": orig_rep_id,
+                        "Account LastActivityDate": last_activity_date,
+                    }
+                )
+
+    _pending_reassignment_data = {
+        "accounts": assigned_accounts,
+        "contacts": assigned_contacts,
+    }
+
+    recipients_summary = [
+        {
+            "rep": r["rep"],
+            "user_id": r["id"],
+            "weight": r["weight"],
+            "accounts_assigned": dest_account_totals[r["id"]],
+            "contacts_assigned": dest_contact_totals[r["id"]],
+            "assigned": dest_contact_totals[r["id"]],
+        }
+        for r in dest_reps
+    ]
+
+    with progress_lock:
+        emit_progress("complete", 100, "Distribution ready.")
 
     return {
-        "total_leads_distributed": total_leads,
+        "total_accounts_distributed": total_accounts,
+        "total_contacts_distributed": total_contacts,
+        "total_leads_distributed": total_contacts,
         "use_custom_weights": use_custom_weights,
-        "sources": sources,
-        "recipients": recipients,
+        "sources": sources_summary,
+        "recipients": recipients_summary,
     }
 
 
-def export_as_csv(plan: dict[str, Any] | None = None) -> Path:
-    """Create an empty reassigned_leads_ddmmyyyy.csv file in the Downloads directory."""
+def _resolve_export_csv_path(downloads_dir: Path) -> Path:
+    """Return a non-colliding reassigned_leads_ddmmyyyy[_N].csv path inside downloads_dir."""
+    stem = f"reassigned_leads_{datetime.now().strftime('%d%m%Y')}"
+    candidate = downloads_dir / f"{stem}.csv"
+    if not candidate.exists():
+        return candidate
+
+    suffix = 2
+    while True:
+        numbered = downloads_dir / f"{stem}_{suffix}.csv"
+        if not numbered.exists():
+            return numbered
+        suffix += 1
+
+
+def export_as_csv(
+    plan: dict[str, Any] | None = None,
+    output_dir: Path | None = None,
+) -> Path:
+    """Export the pending reassignment audit CSV to the user's Downloads directory."""
     _ = plan
-    downloads_dir = get_downloads_dir()
-    filename = f"reassigned_leads_{datetime.now().strftime('%d%m%Y')}.csv"
-    target = downloads_dir / filename
-    target.write_text("", encoding="utf-8")
+    pending = get_pending_reassignment_data()
+    contacts = pending.get("contacts", []) if pending else []
+    if not contacts:
+        raise ValueError(
+            "No reassignment data available to export. Submit a reassignment first."
+        )
+
+    rows = [
+        {
+            "AccountId": contact.get("AccountId") or "",
+            "AccountName": contact.get("Account Name") or "",
+            "AccountLastActivityDate": contact.get("Account LastActivityDate") or "",
+            "ContactId": contact.get("Id") or "",
+            "FirstName": contact.get("First Name") or "",
+            "LastName": contact.get("Last Name") or "",
+            "Email": contact.get("Email") or "",
+            "Phone": contact.get("Phone") or "",
+            "Original_Owner_Name": contact.get("Original Owner Name") or "",
+            "Original_Owner_Id": contact.get("Original Owner Id") or "",
+            "New_Owner_Name": contact.get("New Owner Name") or "",
+            "New_Owner_Id": contact.get("OwnerId") or "",
+        }
+        for contact in contacts
+    ]
+    rows.sort(
+        key=lambda row: (
+            row["New_Owner_Name"],
+            row["AccountName"],
+            row["AccountId"],
+            row["ContactId"],
+        )
+    )
+
+    downloads_dir = output_dir or get_downloads_dir()
+    downloads_dir.mkdir(parents=True, exist_ok=True)
+    target = _resolve_export_csv_path(downloads_dir)
+
+    with target.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=CSV_AUDIT_COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+
     return target
 
 
 def apply(plan: dict[str, Any] | None = None) -> bool:
-    """Apply the stubbed lead reassignment plan by updating in-memory lead counts."""
-    if plan:
-        for source in plan.get("sources", []):
-            rep = source.get("rep")
-            taken = int(source.get("taken", 0))
-            if isinstance(rep, str) and rep:
-                current = STUB_REP_LEADS.get(rep, STUB_DEFAULT_LEADS)
-                STUB_REP_LEADS[rep] = max(0, current - taken)
-
-        for recipient in plan.get("recipients", []):
-            rep = recipient.get("rep")
-            assigned = int(recipient.get("assigned", 0))
-            if isinstance(rep, str) and rep:
-                current = STUB_REP_LEADS.get(rep, STUB_DEFAULT_LEADS)
-                STUB_REP_LEADS[rep] = current + assigned
-
+    """Apply the stubbed lead reassignment plan (leaves pending export data intact)."""
+    _ = plan
     return True

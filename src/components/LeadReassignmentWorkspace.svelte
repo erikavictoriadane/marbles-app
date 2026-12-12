@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Snippet } from "svelte";
+  import { onDestroy, type Snippet } from "svelte";
   import RepCombobox from "./RepCombobox.svelte";
   import ReassignmentResultsModal from "./ReassignmentResultsModal.svelte";
   import type {
@@ -8,6 +8,7 @@
     ReassignmentPlan,
     RecipientRow,
     SourceRow,
+    SubmitProgressResponse,
   } from "../lib/types";
 
   interface Props {
@@ -36,6 +37,43 @@
   let formError = $state<string | null>(null);
   let showFieldErrors = $state(false);
   let isSubmitting = $state(false);
+  let submitProgress = $state<SubmitProgressResponse | null>(null);
+  let submitElapsedSeconds = $state(0);
+
+  let submitPollIntervalId: number | null = null;
+  let submitElapsedIntervalId: number | null = null;
+
+  function clearSubmitTimers() {
+    if (submitPollIntervalId !== null) {
+      window.clearInterval(submitPollIntervalId);
+      submitPollIntervalId = null;
+    }
+    if (submitElapsedIntervalId !== null) {
+      window.clearInterval(submitElapsedIntervalId);
+      submitElapsedIntervalId = null;
+    }
+  }
+
+  onDestroy(() => {
+    clearSubmitTimers();
+  });
+
+  function formatProgressStage(stage: SubmitProgressResponse["stage"]): string {
+    switch (stage) {
+      case "querying":
+        return "Querying Salesforce";
+      case "filtering":
+        return "Filtering & Sampling";
+      case "distributing":
+        return "Balancing Accounts";
+      case "complete":
+        return "Complete";
+      case "error":
+        return "Error";
+      default:
+        return "Preparing";
+    }
+  }
 
   let resultPlan = $state<ReassignmentPlan | null>(null);
   let isExporting = $state(false);
@@ -195,11 +233,48 @@
     }
 
     isSubmitting = true;
+    submitElapsedSeconds = 0;
+    submitProgress = {
+      active: true,
+      stage: "querying",
+      percent: 2,
+      message: "Connecting to Salesforce...",
+      completed_queries: 0,
+      total_queries: sourceRows.length * 4,
+      contacts_fetched: 0,
+      contacts_total: 0,
+    };
+    clearSubmitTimers();
+
     try {
       let backendPort: number;
       let response: Response;
       try {
         backendPort = await getBackendPort();
+
+        submitElapsedIntervalId = window.setInterval(() => {
+          submitElapsedSeconds += 1;
+        }, 1000);
+
+        const pollProgress = async () => {
+          try {
+            const progResp = await fetch(
+              `http://127.0.0.1:${backendPort}/reassignment/submit/progress`
+            );
+            if (!progResp.ok || !isSubmitting) return;
+            const progData = (await progResp.json()) as SubmitProgressResponse;
+            if (isSubmitting) {
+              submitProgress = progData;
+            }
+          } catch {
+            // Ignore transient polling failures while submit is in flight.
+          }
+        };
+
+        submitPollIntervalId = window.setInterval(() => {
+          void pollProgress();
+        }, 300);
+
         response = await fetch(`http://127.0.0.1:${backendPort}/reassignment/submit`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -235,7 +310,9 @@
     } catch (err) {
       formError = extractErrorMessage(err, "Failed to calculate lead reassignment.");
     } finally {
+      clearSubmitTimers();
       isSubmitting = false;
+      submitProgress = null;
     }
   }
 
@@ -257,7 +334,10 @@
       }
 
       const data = (await response.json()) as ExportCsvResponse;
-      exportMessage = `Saved ${data.filename} to ${data.path}`;
+      exportMessage =
+        typeof data.rows === "number"
+          ? `Saved ${data.filename} (${data.rows.toLocaleString()} contacts) to ${data.path}`
+          : `Saved ${data.filename} to ${data.path}`;
     } catch (err) {
       exportError = extractErrorMessage(err, "Unable to export CSV file.");
     } finally {
@@ -588,6 +668,59 @@
         {@render backendNotice()}
       {/if}
 
+      {#if isSubmitting && submitProgress}
+        <div
+          role="status"
+          aria-live="polite"
+          class="mt-4 border-2 border-[#1F1A17] bg-[#FAF4E8] p-3.5 shadow-[4px_4px_0px_#1F1A17]"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2.5">
+              <div class="flex items-center gap-1" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 32 32" fill="none" class="marble-dot marble-dot-1">
+                  <circle cx="16" cy="16" r="13" fill="#2A8C82" stroke="#1F1A17" stroke-width="2.5" />
+                  <circle cx="11" cy="10" r="2.5" fill="#FFFDF8" />
+                </svg>
+                <svg width="14" height="14" viewBox="0 0 32 32" fill="none" class="marble-dot marble-dot-2">
+                  <circle cx="16" cy="16" r="13" fill="#F4B942" stroke="#1F1A17" stroke-width="2.5" />
+                  <circle cx="11" cy="10" r="2.5" fill="#FFFDF8" />
+                </svg>
+                <svg width="14" height="14" viewBox="0 0 32 32" fill="none" class="marble-dot marble-dot-3">
+                  <circle cx="16" cy="16" r="13" fill="#E05A47" stroke="#1F1A17" stroke-width="2.5" />
+                  <circle cx="11" cy="10" r="2.5" fill="#FFFDF8" />
+                </svg>
+              </div>
+              <span class="font-typewriter text-xs font-bold tracking-wider text-[#1F1A17] uppercase">
+                {formatProgressStage(submitProgress.stage)}
+              </span>
+            </div>
+
+            <div class="font-typewriter flex items-center gap-3 text-xs">
+              <span class="text-[#6E6254]">{submitElapsedSeconds}s</span>
+              <span class="font-bold text-[#1F1A17]">{submitProgress.percent}%</span>
+            </div>
+          </div>
+
+          <div
+            role="progressbar"
+            aria-label="Salesforce reassignment calculation progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={submitProgress.percent}
+            class="mt-2.5 h-4 w-full overflow-hidden border-2 border-[#1F1A17] bg-[#FFFDF8] shadow-[3px_3px_0px_#1F1A17]"
+          >
+            <div
+              class="progress-shimmer h-full bg-[#2A8C82] transition-[width] duration-300 ease-out"
+              style={`width: ${submitProgress.percent}%`}
+            ></div>
+          </div>
+
+          <p class="font-typewriter mt-2.5 text-[11px] text-[#5C5044]">
+            {submitProgress.message || "Querying eligible Salesforce accounts and contacts..."}
+          </p>
+        </div>
+      {/if}
+
       <!-- Bottom Submit & Navigation Row -->
       <div class="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-dashed border-[#D8CCB8] pt-5">
         <button
@@ -604,7 +737,7 @@
           disabled={isSubmitting}
           class="ink-btn font-typewriter cursor-pointer bg-[#F4B942] px-8 py-2.5 text-sm font-bold tracking-wider text-[#1F1A17] uppercase hover:bg-[#F7C762] disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {isSubmitting ? "Calculating..." : "Submit"}
+          {isSubmitting ? "Querying Salesforce..." : "Submit"}
         </button>
 
         <button
