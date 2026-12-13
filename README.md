@@ -37,7 +37,7 @@ Cross-platform desktop application built with **Svelte 5 + Tailwind CSS + TypeSc
     ```
   - **Windows**: Download and run `rustup-init.exe` from [rustup.rs](https://rustup.rs/) (or run `winget install Rustlang.Rustup`), then open a new terminal.
 - **Python & `uv` (recommended)**:
-  > **Note:** `npm run build:sidecar` invokes `python3` or `python` from `PATH` to run `scripts/build_sidecar.py`. Ensure Python is on `PATH` (or run `uv run python scripts/build_sidecar.py` directly if only `uv` is installed).
+  > **Note:** `npm run build:sidecar` automatically discovers a Python 3.10+ interpreter (`python` / `py -3` / `python3`, avoiding Windows Store alias stubs) or falls back to `uv run --project backend python`.
   - **Recommended (`uv`)**: `scripts/build_sidecar.py` automatically detects `uv`, downloads Python `3.12` (pinned in `backend/.python-version`), syncs `backend/pyproject.toml`, and freezes the sidecar with PyInstaller.
     - **macOS / Linux**:
       ```sh
@@ -86,11 +86,14 @@ uv --version        # optional, recommended
    npm run build
    ```
 
-#### Optional Verification Checks
+#### Optional Verification Checks & CI
 
 ```sh
+npm run test:sidecar                                # smoke-test the frozen sidecar binary
 npm run check                                       # svelte-check + TypeScript
 npm run build:web                                   # Vite production bundle
 cargo check --manifest-path src-tauri/Cargo.toml    # Rust + Tauri config/capabilities
 ```
+
+GitHub Actions (`.github/workflows/build-verify.yml`) automatically runs these checks, tests the frozen sidecar, and builds Windows (`.msi` / `.exe`) and macOS (`.dmg`) installers on pushes to `main`, pull requests, and manual workflow dispatches.
 

@@ -66,6 +66,8 @@ def main() -> None:
         "uvicorn.protocols.http.h11_impl",
         "--hidden-import",
         "uvicorn.lifespan.on",
+        "--collect-data",
+        "certifi",
         str(backend_dir / "main.py"),
     ]
 

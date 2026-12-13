@@ -72,6 +72,7 @@ app.add_middleware(
         "http://localhost:1420",
         "tauri://localhost",
         "http://tauri.localhost",
+        "https://tauri.localhost",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -496,15 +497,30 @@ def export_reassignment_csv() -> dict[str, bool | int | str]:
 
 
 @app.post("/reassignment/apply")
-def apply_reassignment() -> dict[str, bool]:
-    """Apply the pending lead reassignment plan via stubbed apply()."""
-    if not getattr(app.state, "authenticated", False):
+def apply_reassignment() -> dict[str, Any]:
+    """Apply the pending lead reassignment plan via Salesforce Bulk API and export CSV."""
+    if not getattr(app.state, "authenticated", False) or get_salesforce_client() is None:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
     plan = getattr(app.state, "pending_reassignment", None)
-    applied = bool(apply(plan))
+    try:
+        result = apply(plan)
+    except SalesforceExpiredSession as exc:
+        app.state.authenticated = False
+        app.state.sales_reps = {}
+        app.state.pending_reassignment = None
+        clear_salesforce_client()
+        raise HTTPException(
+            status_code=401,
+            detail="Salesforce session expired. Please re-authenticate.",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except SalesforceConnectionError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
     app.state.pending_reassignment = None
-    return {"applied": applied}
+    return result
 
 
 def _start_stdin_watcher() -> None:

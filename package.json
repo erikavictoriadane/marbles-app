@@ -7,7 +7,8 @@
     "dev:web": "vite",
     "build:web": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "build:sidecar": "node -e \"const { spawnSync } = require('child_process'); for (const cmd of ['python3', 'python']) { const r = spawnSync(cmd, ['scripts/build_sidecar.py'], { stdio: 'inherit' }); if (!r.error) process.exit(r.status ?? 1); } console.error('Python interpreter not found'); process.exit(1);\"",
+    "build:sidecar": "node scripts/run_python.mjs scripts/build_sidecar.py",
+    "test:sidecar": "node scripts/run_python.mjs scripts/smoke_test_sidecar.py",
     "dev": "tauri dev",
     "build": "npm run build:sidecar && tauri build",
     "tauri": "tauri"

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { ReassignmentPlan } from "../lib/types";
+  import type { ApplyReassignmentResponse, ReassignmentPlan } from "../lib/types";
 
   interface Props {
     plan: ReassignmentPlan;
@@ -8,6 +8,7 @@
     exportMessage: string | null;
     exportError: string | null;
     applySuccess: boolean;
+    applyResult: ApplyReassignmentResponse | null;
     applyError: string | null;
     onExportCsv: () => void;
     onApply: () => void;
@@ -22,6 +23,7 @@
     exportMessage,
     exportError,
     applySuccess,
+    applyResult,
     applyError,
     onExportCsv,
     onApply,
@@ -147,6 +149,9 @@
         >
           <p class="font-bold uppercase">CSV Exported</p>
           <p class="mt-1 break-all">{exportMessage}</p>
+          <p class="font-display mt-2 border-t border-dashed border-[#2A8C82]/40 pt-2 text-xs italic text-[#185952]">
+            This CSV can be used to update Account and Contact owners in Salesforce using the Salesforce Data Import Wizard.
+          </p>
         </div>
       {/if}
 
@@ -160,16 +165,55 @@
         </div>
       {/if}
 
-      {#if applySuccess}
-        <div
-          role="status"
-          class="font-typewriter mt-4 border-2 border-[#2A8C82] bg-[#E8F6F4] p-3 text-xs text-[#185952]"
-        >
-          <p class="font-bold uppercase">Reassignment Applied</p>
-          <p class="mt-1">
-            Stubbed lead counts have been updated for all participating sales reps.
-          </p>
-        </div>
+      {#if applySuccess && applyResult}
+        {#if applyResult.total_errors === 0}
+          <div
+            role="status"
+            class="font-typewriter mt-4 border-2 border-[#2A8C82] bg-[#E8F6F4] p-3 text-xs text-[#185952]"
+          >
+            <p class="font-bold uppercase">Reassignment Applied</p>
+            <p class="mt-1">
+              Updated {applyResult.accounts_succeeded.toLocaleString()} Accounts and{" "}
+              {applyResult.contacts_succeeded.toLocaleString()} Contacts in Salesforce.
+            </p>
+          </div>
+        {:else}
+          <div
+            role="alert"
+            class="font-typewriter mt-4 border-2 border-[#9E2A1C] bg-[#FDE8E5] p-3 text-xs text-[#9E2A1C]"
+          >
+            <p class="font-bold uppercase">Reassignment Applied with Errors</p>
+            <p class="mt-1">
+              Accounts: {applyResult.accounts_succeeded.toLocaleString()} succeeded,{" "}
+              {applyResult.accounts_failed.toLocaleString()} failed • Contacts:{" "}
+              {applyResult.contacts_succeeded.toLocaleString()} succeeded,{" "}
+              {applyResult.contacts_failed.toLocaleString()} failed.
+            </p>
+
+            {#if applyResult.unique_errors.length > 0}
+              <p class="mt-2 font-bold uppercase">Unique Error Types</p>
+              <ul class="mt-1 list-disc space-y-0.5 pl-4">
+                {#each applyResult.unique_errors as err (err.error_type)}
+                  <li>
+                    {err.error_type} ({err.count.toLocaleString()})
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+
+            {#if applyResult.error_log}
+              <p class="mt-2 break-all border-t border-dashed border-[#9E2A1C]/40 pt-2">
+                Full error details saved to{" "}
+                <span class="font-bold">{applyResult.error_log.filename}</span> at{" "}
+                {applyResult.error_log.path}
+              </p>
+            {:else if applyResult.error_log_error}
+              <p class="mt-2 break-words border-t border-dashed border-[#9E2A1C]/40 pt-2">
+                {applyResult.error_log_error}
+              </p>
+            {/if}
+          </div>
+        {/if}
       {/if}
 
       {#if applyError}

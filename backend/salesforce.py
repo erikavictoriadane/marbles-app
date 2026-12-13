@@ -1,11 +1,11 @@
 """Salesforce/MARBLES backend operations.
 
-`authenticate()`, `retrieve_sales_reps()`, `submit()`, and `export_as_csv()`
-connect to Salesforce via `simple_salesforce` and export Master Audit CSVs;
-bulk API apply remains stubbed until the next step.
+`authenticate()`, `retrieve_sales_reps()`, `submit()`, `export_as_csv()`, and
+`apply()` connect to Salesforce via `simple_salesforce` for querying,
+Master Audit CSV exports, and Bulk API Account/Contact owner updates.
 """
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 import concurrent.futures
 import csv
@@ -233,18 +233,32 @@ def get_downloads_dir() -> Path:
                 0x4565,
                 (ctypes.c_ubyte * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B),
             )
-            path_ptr = ctypes.c_wchar_p()
             shell32 = ctypes.windll.shell32
             ole32 = ctypes.windll.ole32
-            hr = shell32.SHGetKnownFolderPath(
+
+            sh_get_known_folder_path = shell32.SHGetKnownFolderPath
+            sh_get_known_folder_path.argtypes = [
+                ctypes.POINTER(GUID),
+                wintypes.DWORD,
+                wintypes.HANDLE,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            sh_get_known_folder_path.restype = ctypes.c_long
+
+            co_task_mem_free = ole32.CoTaskMemFree
+            co_task_mem_free.argtypes = [ctypes.c_void_p]
+            co_task_mem_free.restype = None
+
+            path_ptr = ctypes.c_void_p()
+            hr = sh_get_known_folder_path(
                 ctypes.byref(folder_id), 0, None, ctypes.byref(path_ptr)
             )
             try:
                 if hr == 0 and path_ptr.value:
-                    downloads_dir = Path(path_ptr.value)
+                    downloads_dir = Path(ctypes.wstring_at(path_ptr.value))
             finally:
-                if path_ptr.value is not None:
-                    ole32.CoTaskMemFree(path_ptr)
+                if path_ptr.value:
+                    co_task_mem_free(path_ptr)
         except Exception:
             downloads_dir = Path.home() / "Downloads"
     elif sys.platform.startswith("linux"):
@@ -719,16 +733,16 @@ def submit(
     }
 
 
-def _resolve_export_csv_path(downloads_dir: Path) -> Path:
-    """Return a non-colliding reassigned_leads_ddmmyyyy[_N].csv path inside downloads_dir."""
-    stem = f"reassigned_leads_{datetime.now().strftime('%d%m%Y')}"
-    candidate = downloads_dir / f"{stem}.csv"
+def _resolve_downloads_file_path(downloads_dir: Path, prefix: str, ext: str) -> Path:
+    """Return a non-colliding <prefix>_ddmmyyyy[_N].<ext> path inside downloads_dir."""
+    stem = f"{prefix}_{datetime.now().strftime('%d%m%Y')}"
+    candidate = downloads_dir / f"{stem}.{ext}"
     if not candidate.exists():
         return candidate
 
     suffix = 2
     while True:
-        numbered = downloads_dir / f"{stem}_{suffix}.csv"
+        numbered = downloads_dir / f"{stem}_{suffix}.{ext}"
         if not numbered.exists():
             return numbered
         suffix += 1
@@ -737,10 +751,11 @@ def _resolve_export_csv_path(downloads_dir: Path) -> Path:
 def export_as_csv(
     plan: dict[str, Any] | None = None,
     output_dir: Path | None = None,
+    pending_data: dict[str, Any] | None = None,
 ) -> Path:
     """Export the pending reassignment audit CSV to the user's Downloads directory."""
     _ = plan
-    pending = get_pending_reassignment_data()
+    pending = pending_data if pending_data is not None else get_pending_reassignment_data()
     contacts = pending.get("contacts", []) if pending else []
     if not contacts:
         raise ValueError(
@@ -775,7 +790,7 @@ def export_as_csv(
 
     downloads_dir = output_dir or get_downloads_dir()
     downloads_dir.mkdir(parents=True, exist_ok=True)
-    target = _resolve_export_csv_path(downloads_dir)
+    target = _resolve_downloads_file_path(downloads_dir, "reassigned_leads", "csv")
 
     with target.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=CSV_AUDIT_COLUMNS)
@@ -785,7 +800,343 @@ def export_as_csv(
     return target
 
 
-def apply(plan: dict[str, Any] | None = None) -> bool:
-    """Apply the stubbed lead reassignment plan (leaves pending export data intact)."""
-    _ = plan
-    return True
+_ERROR_CODE_LABELS: dict[str, str] = {
+    "DUPLICATES_DETECTED": "Duplicate Record (DUPLICATES_DETECTED)",
+    "DUPLICATE_VALUE": "Duplicate Record (DUPLICATE_VALUE)",
+    "INSUFFICIENT_ACCESS_OR_READONLY": "Permissions Error (INSUFFICIENT_ACCESS_OR_READONLY)",
+    "INSUFFICIENT_ACCESS_ON_CROSS_REFERENCE_ENTITY": (
+        "Permissions Error (INSUFFICIENT_ACCESS_ON_CROSS_REFERENCE_ENTITY)"
+    ),
+    "FIELD_CUSTOM_VALIDATION_EXCEPTION": (
+        "Validation Rule Error (FIELD_CUSTOM_VALIDATION_EXCEPTION)"
+    ),
+    "UNABLE_TO_LOCK_ROW": "Record Lock Error (UNABLE_TO_LOCK_ROW)",
+    "ENTITY_IS_DELETED": "Deleted Record (ENTITY_IS_DELETED)",
+    "INACTIVE_OWNER_OR_USER": "Inactive Owner (INACTIVE_OWNER_OR_USER)",
+}
+_STATUS_CODE_PREFIX_RE = re.compile(r"^([A-Z][A-Z0-9_]{2,})\s*:")
+
+
+def _normalize_error_type(status_code: str | None, message: str) -> str:
+    """Normalize a Salesforce Bulk API error into a deduplicatable category label."""
+    code = (status_code or "").strip().upper()
+    if not code and message:
+        match = _STATUS_CODE_PREFIX_RE.match(message.strip())
+        if match:
+            code = match.group(1)
+
+    if code:
+        if code in _ERROR_CODE_LABELS:
+            return _ERROR_CODE_LABELS[code]
+        return f"{code.replace('_', ' ').title()} ({code})"
+
+    lowered = message.lower()
+    if "duplicate" in lowered:
+        return "Duplicate Record"
+    if "permission" in lowered or "insufficient access" in lowered:
+        return "Permissions Error"
+    if "validation" in lowered:
+        return "Validation Rule Error"
+    if "unable to lock" in lowered or "lock" in lowered:
+        return "Record Lock Error"
+    if "connection" in lowered or "timed out" in lowered or "timeout" in lowered:
+        return "Connection Error"
+
+    cleaned = " ".join(message.split())
+    if len(cleaned) > 80:
+        return cleaned[:77] + "..."
+    return cleaned or "Unknown Salesforce Error"
+
+
+def _extract_record_error_details(raw_errors: Any, raw_message: Any) -> tuple[str, str]:
+    """Extract (error_type, detail_message) from a bulk result's error payload."""
+    status_code: str | None = None
+    messages: list[str] = []
+
+    if isinstance(raw_errors, list):
+        for item in raw_errors:
+            if isinstance(item, dict):
+                if not status_code and item.get("statusCode"):
+                    status_code = str(item.get("statusCode"))
+                msg = str(item.get("message") or "").strip()
+                fields = item.get("fields")
+                if isinstance(fields, list) and fields:
+                    field_str = ", ".join(str(f) for f in fields if f)
+                    if field_str:
+                        msg = f"{msg} [fields: {field_str}]" if msg else f"fields: {field_str}"
+                if msg:
+                    messages.append(msg)
+                elif item.get("statusCode"):
+                    messages.append(str(item.get("statusCode")))
+            elif item:
+                messages.append(str(item).strip())
+    elif isinstance(raw_errors, dict):
+        if raw_errors.get("statusCode"):
+            status_code = str(raw_errors.get("statusCode"))
+        msg = str(raw_errors.get("message") or "").strip()
+        if msg:
+            messages.append(msg)
+    elif raw_errors:
+        messages.append(str(raw_errors).strip())
+
+    if not messages and raw_message:
+        messages.append(str(raw_message).strip())
+
+    detail = "; ".join(messages) if messages else "Unknown bulk update failure"
+    return _normalize_error_type(status_code, detail), detail
+
+
+def _run_bulk_update(
+    client: Salesforce,
+    object_name: str,
+    payload: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Execute a Salesforce Bulk API v1 update for Account or Contact records."""
+    if not payload:
+        return {"attempted": 0, "succeeded": 0, "failed": 0, "errors": []}
+
+    attempted = len(payload)
+    try:
+        bulk_obj = getattr(client.bulk, object_name)
+        results = list(bulk_obj.update(payload, batch_size=10000, use_serial=False))
+    except SalesforceExpiredSession:
+        clear_salesforce_client()
+        raise
+    except requests.exceptions.RequestException as exc:
+        detail = str(exc)
+        return {
+            "attempted": attempted,
+            "succeeded": 0,
+            "failed": attempted,
+            "errors": [
+                {
+                    "object_name": object_name,
+                    "record_id": "ALL",
+                    "owner_id": "",
+                    "error_type": "Connection Error",
+                    "detail": detail,
+                }
+            ],
+        }
+    except SalesforceError as exc:
+        detail = str(exc)
+        status = getattr(exc, "status", None)
+        code = str(status) if status and not str(status).isdigit() else None
+        return {
+            "attempted": attempted,
+            "succeeded": 0,
+            "failed": attempted,
+            "errors": [
+                {
+                    "object_name": object_name,
+                    "record_id": "ALL",
+                    "owner_id": "",
+                    "error_type": _normalize_error_type(code, detail),
+                    "detail": detail,
+                }
+            ],
+        }
+    except Exception as exc:
+        detail = str(exc) or exc.__class__.__name__
+        return {
+            "attempted": attempted,
+            "succeeded": 0,
+            "failed": attempted,
+            "errors": [
+                {
+                    "object_name": object_name,
+                    "record_id": "ALL",
+                    "owner_id": "",
+                    "error_type": _normalize_error_type(None, detail),
+                    "detail": detail,
+                }
+            ],
+        }
+
+    succeeded = 0
+    errors: list[dict[str, str]] = []
+    for idx, res in enumerate(results):
+        if isinstance(res, dict) and res.get("success"):
+            succeeded += 1
+            continue
+
+        row_payload = payload[idx] if idx < len(payload) else {}
+        record_id = str(
+            (res.get("id") if isinstance(res, dict) else None)
+            or row_payload.get("Id")
+            or f"index {idx}"
+        )
+        owner_id = str(row_payload.get("OwnerId") or "")
+        raw_errors = res.get("errors") if isinstance(res, dict) else res
+        raw_message = res.get("message") if isinstance(res, dict) else None
+        error_type, detail = _extract_record_error_details(raw_errors, raw_message)
+        errors.append(
+            {
+                "object_name": object_name,
+                "record_id": record_id,
+                "owner_id": owner_id,
+                "error_type": error_type,
+                "detail": detail,
+            }
+        )
+
+    failed = max(len(errors), attempted - succeeded)
+    return {
+        "attempted": attempted,
+        "succeeded": succeeded,
+        "failed": failed,
+        "errors": errors,
+    }
+
+
+def _write_error_log(
+    error_entries: list[dict[str, Any]],
+    summary: dict[str, int],
+    unique_errors: list[dict[str, Any]],
+    output_dir: Path | None = None,
+) -> Path:
+    """Write all Bulk API reassignment failure details to Downloads/reassignment_errors_<ddmmyyyy>.txt."""
+    downloads_dir = output_dir or get_downloads_dir()
+    downloads_dir.mkdir(parents=True, exist_ok=True)
+    target = _resolve_downloads_file_path(downloads_dir, "reassignment_errors", "txt")
+
+    lines = [
+        "MARBLES Lead Reassignment Error Report",
+        f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        (
+            f"Accounts: {summary['accounts_succeeded']} succeeded, "
+            f"{summary['accounts_failed']} failed (of {summary['accounts_attempted']})"
+        ),
+        (
+            f"Contacts: {summary['contacts_succeeded']} succeeded, "
+            f"{summary['contacts_failed']} failed (of {summary['contacts_attempted']})"
+        ),
+        "",
+        "Unique Error Types:",
+    ]
+    for err in unique_errors:
+        lines.append(f"  - {err['error_type']}: {err['count']}")
+
+    lines.extend(["", "Detailed Errors:"])
+    for entry in error_entries:
+        lines.append(
+            f"[{entry['object_name']}] {entry['record_id']} | "
+            f"TargetOwnerId={entry['owner_id'] or 'N/A'} | "
+            f"{entry['error_type']} | {entry['detail']}"
+        )
+
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return target
+
+
+def apply(
+    plan: dict[str, Any] | None = None,
+    sf_client: Salesforce | None = None,
+    output_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Bulk-update Account and Contact owners in Salesforce, log errors, and export CSV."""
+    client = sf_client or get_salesforce_client()
+    if client is None:
+        raise RuntimeError("Not authenticated with Salesforce")
+
+    pending = get_pending_reassignment_data()
+    accounts = pending.get("accounts", []) if pending else []
+    contacts = pending.get("contacts", []) if pending else []
+    if not accounts and not contacts:
+        raise ValueError(
+            "No reassignment data available to apply. Submit a reassignment first."
+        )
+
+    account_payload: list[dict[str, str]] = []
+    seen_account_ids: set[str] = set()
+    for acc in accounts:
+        acc_id = str(acc.get("Id") or "").strip()
+        owner_id = str(acc.get("OwnerId") or "").strip()
+        if acc_id and owner_id and acc_id not in seen_account_ids:
+            seen_account_ids.add(acc_id)
+            account_payload.append({"Id": acc_id, "OwnerId": owner_id})
+
+    contact_payload: list[dict[str, str]] = []
+    seen_contact_ids: set[str] = set()
+    for con in contacts:
+        con_id = str(con.get("Id") or "").strip()
+        owner_id = str(con.get("OwnerId") or "").strip()
+        if con_id and owner_id and con_id not in seen_contact_ids:
+            seen_contact_ids.add(con_id)
+            contact_payload.append({"Id": con_id, "OwnerId": owner_id})
+
+    acc_res: dict[str, Any] = {"attempted": 0, "succeeded": 0, "failed": 0, "errors": []}
+    con_res: dict[str, Any] = {"attempted": 0, "succeeded": 0, "failed": 0, "errors": []}
+    all_errors: list[dict[str, Any]] = []
+    unique_errors: list[dict[str, Any]] = []
+    err_log_path: Path | None = None
+    error_log_error: str | None = None
+    csv_path: Path | None = None
+    csv_export_error: str | None = None
+
+    try:
+        acc_res = _run_bulk_update(client, "Account", account_payload)
+        con_res = _run_bulk_update(client, "Contact", contact_payload)
+        all_errors = [*acc_res["errors"], *con_res["errors"]]
+
+        if all_errors:
+            error_counts = Counter(err["error_type"] for err in all_errors)
+            unique_errors = [
+                {"error_type": err_type, "count": count}
+                for err_type, count in error_counts.most_common()
+            ]
+            summary = {
+                "accounts_attempted": acc_res["attempted"],
+                "accounts_succeeded": acc_res["succeeded"],
+                "accounts_failed": acc_res["failed"],
+                "contacts_attempted": con_res["attempted"],
+                "contacts_succeeded": con_res["succeeded"],
+                "contacts_failed": con_res["failed"],
+            }
+            try:
+                err_log_path = _write_error_log(
+                    all_errors,
+                    summary,
+                    unique_errors,
+                    output_dir=output_dir,
+                )
+            except OSError as exc:
+                error_log_error = f"Failed to write error log to Downloads folder: {exc}"
+    finally:
+        try:
+            csv_path = export_as_csv(
+                plan,
+                output_dir=output_dir,
+                pending_data=pending,
+            )
+        except (OSError, ValueError) as exc:
+            csv_export_error = f"Failed to write CSV to Downloads folder: {exc}"
+
+    return {
+        "applied": True,
+        "accounts_attempted": acc_res["attempted"],
+        "accounts_succeeded": acc_res["succeeded"],
+        "accounts_failed": acc_res["failed"],
+        "contacts_attempted": con_res["attempted"],
+        "contacts_succeeded": con_res["succeeded"],
+        "contacts_failed": con_res["failed"],
+        "total_errors": len(all_errors),
+        "unique_errors": unique_errors,
+        "error_log": (
+            {"filename": err_log_path.name, "path": str(err_log_path)}
+            if err_log_path is not None
+            else None
+        ),
+        "error_log_error": error_log_error,
+        "csv_export": (
+            {
+                "exported": True,
+                "filename": csv_path.name,
+                "path": str(csv_path),
+                "rows": len(contacts),
+            }
+            if csv_path is not None
+            else None
+        ),
+        "csv_export_error": csv_export_error,
+    }

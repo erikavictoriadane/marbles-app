@@ -48,8 +48,30 @@ export interface ExportCsvResponse {
   rows?: number;
 }
 
+export interface ApplyErrorSummary {
+  error_type: string;
+  count: number;
+}
+
+export interface ErrorLogFile {
+  filename: string;
+  path: string;
+}
+
 export interface ApplyReassignmentResponse {
   applied: boolean;
+  accounts_attempted: number;
+  accounts_succeeded: number;
+  accounts_failed: number;
+  contacts_attempted: number;
+  contacts_succeeded: number;
+  contacts_failed: number;
+  total_errors: number;
+  unique_errors: ApplyErrorSummary[];
+  error_log: ErrorLogFile | null;
+  error_log_error: string | null;
+  csv_export: ExportCsvResponse | null;
+  csv_export_error: string | null;
 }
 
 export interface SubmitProgressResponse {

@@ -81,7 +81,14 @@
   let exportMessage = $state<string | null>(null);
   let exportError = $state<string | null>(null);
   let applySuccess = $state(false);
+  let applyResult = $state<ApplyReassignmentResponse | null>(null);
   let applyError = $state<string | null>(null);
+
+  function formatExportMessage(data: ExportCsvResponse): string {
+    return typeof data.rows === "number"
+      ? `Saved ${data.filename} (${data.rows.toLocaleString()} contacts) to ${data.path}`
+      : `Saved ${data.filename} to ${data.path}`;
+  }
 
   function extractErrorMessage(err: unknown, fallback: string): string {
     if (err instanceof Error) return err.message;
@@ -181,6 +188,7 @@
     exportMessage = null;
     exportError = null;
     applySuccess = false;
+    applyResult = null;
     applyError = null;
   }
 
@@ -305,6 +313,7 @@
       exportMessage = null;
       exportError = null;
       applySuccess = false;
+      applyResult = null;
       applyError = null;
       resultPlan = plan;
     } catch (err) {
@@ -334,10 +343,7 @@
       }
 
       const data = (await response.json()) as ExportCsvResponse;
-      exportMessage =
-        typeof data.rows === "number"
-          ? `Saved ${data.filename} (${data.rows.toLocaleString()} contacts) to ${data.path}`
-          : `Saved ${data.filename} to ${data.path}`;
+      exportMessage = formatExportMessage(data);
     } catch (err) {
       exportError = extractErrorMessage(err, "Unable to export CSV file.");
     } finally {
@@ -348,6 +354,9 @@
   async function handleApplyReassignment() {
     isApplying = true;
     applyError = null;
+    applyResult = null;
+    exportMessage = null;
+    exportError = null;
 
     try {
       const backendPort = await getBackendPort();
@@ -366,7 +375,13 @@
         applyError = "Apply operation returned false.";
         return;
       }
+      applyResult = data;
       applySuccess = true;
+      if (data.csv_export) {
+        exportMessage = formatExportMessage(data.csv_export);
+      } else if (data.csv_export_error) {
+        exportError = data.csv_export_error;
+      }
     } catch (err) {
       applyError = extractErrorMessage(err, "Unable to apply reassignment.");
     } finally {
@@ -761,6 +776,7 @@
     {exportMessage}
     {exportError}
     {applySuccess}
+    {applyResult}
     {applyError}
     onExportCsv={handleExportCsv}
     onApply={handleApplyReassignment}

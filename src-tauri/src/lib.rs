@@ -23,7 +23,7 @@ async fn get_backend_port(state: tauri::State<'_, BackendState>) -> Result<u16, 
         return Ok(port);
     }
 
-    tokio::time::timeout(Duration::from_secs(15), rx.wait_for(|port| port.is_some()))
+    tokio::time::timeout(Duration::from_secs(30), rx.wait_for(|port| port.is_some()))
         .await
         .map_err(|_| "Timed out waiting for Python sidecar to report its port".to_string())?
         .map_err(|_| "Python sidecar exited before reporting its port".to_string())?;
@@ -61,7 +61,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![get_backend_port, exit_app])
         .setup(move |app| {
-            let sidecar_cmd = app.shell().sidecar("backend")?;
+            let sidecar_cmd = app
+                .shell()
+                .sidecar("backend")?
+                .set_process_group(true)
+                .kill_on_drop(true);
             let (mut rx, child) = sidecar_cmd.spawn()?;
 
             if let Ok(mut guard) = setup_child_state.lock() {
